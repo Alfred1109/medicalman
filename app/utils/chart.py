@@ -3,6 +3,45 @@ import pandas as pd
 from typing import List, Dict, Any, Optional
 from app.config import config
 
+
+DEFAULT_CHART_OPTIONS = {
+    'responsive': True,
+    'maintainAspectRatio': False,
+    'plugins': {
+        'title': {
+            'display': True,
+            'text': ''
+        },
+        'legend': {
+            'display': True,
+            'position': 'top'
+        }
+    }
+}
+
+
+def _get_chart_style(chart_type: str, colors: List[str]) -> Dict[str, Any]:
+    """返回基础图表样式，避免将 MIME 配置误当作配色配置。"""
+    palette = colors or generate_random_colors(1)
+    primary_color = palette[0]
+
+    if chart_type == 'line':
+        return {
+            'backgroundColor': 'rgba(84, 112, 198, 0.2)',
+            'borderColor': '#5470c6',
+        }
+
+    if chart_type in {'pie', 'doughnut'}:
+        return {
+            'backgroundColor': palette,
+            'borderColor': '#ffffff',
+        }
+
+    return {
+        'backgroundColor': palette,
+        'borderColor': palette,
+    }
+
 def generate_random_colors(count: int) -> List[str]:
     """
     生成随机颜色列表
@@ -40,6 +79,7 @@ def generate_chart_data(df: pd.DataFrame, chart_type: str, x_field: str, y_field
     
     colors = generate_random_colors(len(df))
     
+    chart_style = _get_chart_style(chart_type, colors)
     chart_config = {
         'type': chart_type,
         'data': {
@@ -47,12 +87,12 @@ def generate_chart_data(df: pd.DataFrame, chart_type: str, x_field: str, y_field
             'datasets': [{
                 'label': y_field,
                 'data': df[y_field].tolist(),
-                'backgroundColor': config.UTILS['mime_types'][chart_type]['background'] if chart_type in ['bar', 'pie', 'doughnut'] else config.UTILS['mime_types']['line']['background'],
-                'borderColor': config.UTILS['mime_types']['line']['border'] if chart_type == 'line' else config.UTILS['mime_types'][chart_type]['border'],
+                'backgroundColor': chart_style['backgroundColor'],
+                'borderColor': chart_style['borderColor'],
                 'borderWidth': 1
             }]
         },
-        'options': config.UTILS['options']
+        'options': config.UTILS.get('options', DEFAULT_CHART_OPTIONS)
     }
     
     chart_config['options']['plugins']['title']['text'] = title
@@ -550,7 +590,7 @@ def generate_mixed_chart(chart_config: Dict[str, Any], data: pd.DataFrame) -> Di
     if not x_field or not y_fields:
         raise ValueError("x_field and y_fields are required")
     
-    colors = viz.get('style', {}).get('colors', config.UTILS['mixed_chart']['colors'])
+    colors = viz.get('style', {}).get('colors', config.UTILS.get('mixed_chart', {}).get('colors', ['#5470c6', '#91cc75']))
     
     datasets = []
     for i, y_field in enumerate(y_fields):
@@ -569,8 +609,8 @@ def generate_mixed_chart(chart_config: Dict[str, Any], data: pd.DataFrame) -> Di
             'labels': data[x_field].tolist(),
             'datasets': datasets
         },
-        'options': config.UTILS['options']
+        'options': config.UTILS.get('options', DEFAULT_CHART_OPTIONS)
     }
     
     chart_config['options']['plugins']['title']['text'] = title
-    return chart_config 
+    return chart_config

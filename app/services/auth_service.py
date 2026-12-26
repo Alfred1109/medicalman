@@ -84,7 +84,7 @@ class AuthService:
             return False, "用户名已存在"
         
         # 创建新用户
-        from app.extensions import db
+        from app import db
         try:
             new_user = User(username=username, email=email, department=department, role=role)
             new_user.set_password(password)
@@ -205,4 +205,4 @@ class AuthService:
         image.save(img_byte_arr, format='PNG')
         img_byte_arr = img_byte_arr.getvalue()
         
-        return captcha_text, img_byte_arr 
+        return captcha_text, img_byte_arr

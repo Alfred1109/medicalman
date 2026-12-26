@@ -24,7 +24,7 @@ from app.utils.captcha import generate_captcha
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
 # 火山方舟API配置
-VOLCENGINE_API_KEY = "3470059d-f774-4302-81e0-50fa017fea38"  # 请替换为您的实际API Key
+VOLCENGINE_API_KEY = os.environ.get("VOLCENGINE_API_KEY", "")
 VOLCENGINE_API_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
 VOLCENGINE_MODEL = "deepseek-v3-241226"  # 使用深度求索大模型
 

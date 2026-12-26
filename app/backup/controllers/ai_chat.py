@@ -557,16 +557,22 @@ def upload_file():
     """上传文件"""
     try:
         allowed_extensions = ALLOWED_EXTENSIONS
-        # ... rest of the code ...
+        return jsonify(success=False, error="备份控制器中的上传功能占位实现未启用")
+    except Exception as e:
+        return jsonify(success=False, error=str(e))
 
 def download_file():
     """下载文件"""
     try:
         upload_folder = UPLOAD_FOLDER
-        # ... rest of the code ...
+        return jsonify(success=False, error="备份控制器中的下载功能占位实现未启用")
+    except Exception as e:
+        return jsonify(success=False, error=str(e))
 
 def delete_file():
     """删除文件"""
     try:
         upload_folder = UPLOAD_FOLDER
-        # ... rest of the code ... 
+        return jsonify(success=False, error="备份控制器中的删除功能占位实现未启用")
+    except Exception as e:
+        return jsonify(success=False, error=str(e))

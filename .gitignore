@@ -37,6 +37,9 @@ ENV/
 
 # Logs
 *.log
+logs/
+flask_session/
+instance/flask_session/
 
 # Local development settings
 .env
@@ -47,4 +50,11 @@ static/uploads/
 
 # System files
 .DS_Store
-Thumbs.db 
+Thumbs.db
+
+instance/*.analysis/
+instance/demo/
+instance/*-shm
+instance/*-wal
+output/playwright/analysis-upgrade/
+static/analysis-vendor/

@@ -34,8 +34,7 @@ from app.prompts.responding import (
     COMPREHENSIVE_RESPONSE_SYSTEM_PROMPT,
     COMPREHENSIVE_RESPONSE_USER_PROMPT
 )
-from app.config import (
-    DATA_ANALYSIS_KEYWORDS,
+from app.config.base import (
     UPLOAD_FOLDER,
     ALLOWED_EXTENSIONS
 )

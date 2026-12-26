@@ -60,7 +60,12 @@ SQL_ERROR_MESSAGES = {
 
 # 导入LangChain相关库
 from langchain_community.utilities import SQLDatabase
-from langchain.chains import create_sql_query_chain
+try:
+    from langchain_classic.chains import create_sql_query_chain
+except ModuleNotFoundError as exc:
+    if exc.name != "langchain_classic":
+        raise
+    from langchain.chains import create_sql_query_chain
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 

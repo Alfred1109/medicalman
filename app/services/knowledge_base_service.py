@@ -16,9 +16,15 @@ from langchain_community.vectorstores import FAISS
 from langchain_community.document_loaders import TextLoader
 from langchain_community.embeddings.huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.chains import RetrievalQA
-from langchain.chains.retrieval_qa.base import BaseRetrievalQA
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+try:
+    from langchain_classic.chains import RetrievalQA
+    from langchain_classic.chains.retrieval_qa.base import BaseRetrievalQA
+except ModuleNotFoundError as exc:
+    if exc.name != "langchain_classic":
+        raise
+    from langchain.chains import RetrievalQA
+    from langchain.chains.retrieval_qa.base import BaseRetrievalQA
 
 class KnowledgeBaseService(BaseLLMService):
     """
@@ -168,7 +174,7 @@ class KnowledgeBaseService(BaseLLMService):
     @property
     def _langchain_llm(self):
         """为LangChain提供兼容的LLM包装器"""
-        from langchain.llms.base import LLM
+        from langchain_core.language_models.llms import LLM
         from typing import Optional, List, Mapping, Any
         
         class CustomLLM(LLM):

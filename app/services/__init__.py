@@ -1,22 +1,20 @@
-"""
-服务包初始化文件
-"""
-from .auth_service import AuthService
-from .sql_service import SQLService
-from .chart_service import ChartService
-from .text_analysis_service import TextAnalysisService
-from .base_llm_service import BaseLLMService
-from .llm_service import LLMService, LLMServiceFactory
-from .knowledge_base_service import KnowledgeBaseService
+"""服务按需导入，避免在启动、授权和统计查询时初始化全部模型客户端。"""
+from importlib import import_module
 
-# 导出服务类
-__all__ = [
-    'AuthService', 
-    'LLMService', 
-    'LLMServiceFactory',
-    'SQLService',
-    'ChartService',
-    'TextAnalysisService',
-    'BaseLLMService',
-    'KnowledgeBaseService'
-] 
+_MODULES = {
+    'AuthService': 'auth_service',
+    'LLMService': 'llm_service',
+    'LLMServiceFactory': 'llm_service',
+    'SQLService': 'sql_service',
+    'ChartService': 'chart_service',
+    'TextAnalysisService': 'text_analysis_service',
+    'BaseLLMService': 'base_llm_service',
+    'KnowledgeBaseService': 'knowledge_base_service',
+}
+__all__ = list(_MODULES)
+
+
+def __getattr__(name):
+    if name not in _MODULES:
+        raise AttributeError(name)
+    return getattr(import_module('.' + _MODULES[name], __name__), name)

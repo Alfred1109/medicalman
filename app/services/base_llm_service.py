@@ -16,7 +16,6 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 ENV_FILE = ROOT_DIR / '.env'
 
 # 明确指定.env文件路径
-print(f"加载环境变量文件: {ENV_FILE}")
 load_dotenv(dotenv_path=ENV_FILE)
 
 # 从配置中获取API设置，使用配置文件中的默认值作为fallback
@@ -53,10 +52,6 @@ class BaseLLMService:
         self.max_retries = MAX_RETRIES
         self.retry_delay = RETRY_DELAY
         
-        print(f"初始化BaseLLMService，使用模型: {self.model_name}")
-        print(f"API密钥: {self.api_key[:5]}...{self.api_key[-5:]}")
-        print(f"API端点: {self.api_url}")
-    
     def call_api(self, system_prompt: str, user_message: str, 
                 temperature=0.7, top_p=0.8, top_k=50, 
                 max_tokens=None, retry_count=None) -> Optional[str]:
@@ -153,12 +148,10 @@ class BaseLLMService:
                                 return None
                         else:
                             print(f"警告: API返回状态码 {response.status_code}")
-                            print(f"响应详情: {response.text[:500]}...")
                             
                             # 如果是4xx错误(客户端错误)，可以输出更详细的请求信息以便调试
                             if 400 <= response.status_code < 500:
                                 print(f"API请求详情:")
-                                print(f"- URL: {self.api_url}")
                                 print(f"- Model: {self.model_name}")
                                 print(f"- 系统提示长度: {len(system_prompt)}")
                                 print(f"- 用户消息长度: {len(user_message)}")
@@ -212,4 +205,4 @@ class BaseLLMService:
             print(f"调用LLM API时发生错误: {str(e)}")
             print(f"错误堆栈: {traceback.format_exc()}")
             # 返回错误消息而不是None，这样用户会看到具体原因而不是无限等待
-            return config.LLM_ERROR_MESSAGES['api_error'].format(str(e)) 
+            return config.LLM_ERROR_MESSAGES['api_error'].format(str(e))

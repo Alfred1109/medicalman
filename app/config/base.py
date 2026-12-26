@@ -33,8 +33,8 @@ WTF_CSRF_ENABLED = True
 # 会话配置
 SESSION_TYPE = 'filesystem'
 SESSION_PERMANENT = True
-SESSION_FILE_DIR = os.path.join(BASE_DIR, 'flask_session')
-PERMANENT_SESSION_LIFETIME = 3600  # 会话有效期（秒）
+SESSION_FILE_DIR = os.path.join(INSTANCE_DIR, 'flask_session')
+PERMANENT_SESSION_LIFETIME = timedelta(hours=1)
 SESSION_USE_SIGNER = False
 SESSION_KEY_PREFIX = 'session:'
 SESSION_COOKIE_SECURE = False
@@ -48,11 +48,33 @@ LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 
 # 数据库配置
 DATABASE_PATH = os.path.abspath(os.path.join(INSTANCE_DIR, 'medical_workload.db'))
+SQLALCHEMY_DATABASE_URI = f"sqlite:///{DATABASE_PATH}"
+SQLALCHEMY_TRACK_MODIFICATIONS = False
 DATABASE_SCHEMA = os.path.join(BASE_DIR, 'schema.sql')
 DATABASE_TIMEOUT = 30
 DATABASE_CACHE_SIZE = 2000
 DATABASE_JOURNAL_MODE = 'WAL'
 DATABASE_SYNCHRONOUS = 'NORMAL'
+DB_PRAGMA_SETTINGS = {
+    'journal_mode': 'WAL',
+    'foreign_keys': 'ON',
+    'cache_size': 2000,
+    'synchronous': 1
+}
+DB_ERROR_CODES = {
+    'connection': 1001,
+    'query': 1002,
+    'transaction': 1003,
+    'data': 1004,
+    'init': 1005
+}
+DB_ERROR_MESSAGES = {
+    'connection_error': '数据库连接错误: {}',
+    'query_error': '查询执行错误: {}',
+    'transaction_error': '事务执行错误: {}',
+    'data_error': '数据操作错误: {}',
+    'init_error': '数据库初始化错误: {}'
+}
 
 # 上传文件配置
 UPLOAD_FOLDER = UPLOAD_DIR
@@ -72,7 +94,7 @@ CAPTCHA_CHARS = string.ascii_letters + string.digits
 CAPTCHA_LENGTH = 4
 
 # API配置
-VOLCENGINE_API_KEY = os.environ.get('VOLCENGINE_API_KEY', "3470059d-f774-4302-81e0-50fa017fea38")
+VOLCENGINE_API_KEY = os.environ.get('VOLCENGINE_API_KEY', "")
 VOLCENGINE_API_URL = os.environ.get('VOLCENGINE_API_URL', "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
 VOLCENGINE_MODEL = os.environ.get('VOLCENGINE_MODEL', "deepseek-v3-241226")
 
@@ -88,6 +110,36 @@ DATA_ANALYSIS_KEYWORDS = [
     '科室', '专科', '医生', '患者', '对比', '分析',
     '目标', '达成', '完成率', '绩效'
 ]
+DATA_ANALYSIS = {
+    'report': {
+        'default_title': '医疗数据分析报告',
+        'minimal_title': '医疗数据概览',
+        'html_style': {'full_width': True}
+    },
+    'chart': {
+        'correlation_heatmap': {
+            'x_label': '指标',
+            'y_label': '指标',
+            'color_label': '相关系数',
+            'color_scale': 'RdBu',
+            'title': '相关性热图'
+        }
+    },
+    'trend': {
+        'growth_rate': {
+            'multiplier': 100,
+            'round_digits': 2
+        }
+    },
+    'default_columns': {
+        'date': '日期',
+        'value': '数量',
+        'year_month': '年月',
+        'actual': '实际值',
+        'target': '目标值',
+        'rate': '完成率'
+    }
+}
 
 # 图表配置
 CHART_DEFAULT_TYPE = "line"
@@ -321,6 +373,23 @@ UTILS = {
         'ensure_ascii': False,
         'indent': 2,
         'separator': '.'
+    },
+    'options': {
+        'responsive': True,
+        'maintainAspectRatio': False,
+        'plugins': {
+            'title': {
+                'display': True,
+                'text': ''
+            },
+            'legend': {
+                'display': True,
+                'position': 'top'
+            }
+        }
+    },
+    'mixed_chart': {
+        'colors': ['#5470c6', '#91cc75', '#fac858', '#ee6666']
     }
 }
 
@@ -368,11 +437,16 @@ class BaseConfig:
     
     # 数据库配置
     DATABASE_PATH = DATABASE_PATH
+    SQLALCHEMY_DATABASE_URI = SQLALCHEMY_DATABASE_URI
+    SQLALCHEMY_TRACK_MODIFICATIONS = SQLALCHEMY_TRACK_MODIFICATIONS
     DATABASE_SCHEMA = DATABASE_SCHEMA
     DATABASE_TIMEOUT = DATABASE_TIMEOUT
     DATABASE_CACHE_SIZE = DATABASE_CACHE_SIZE
     DATABASE_JOURNAL_MODE = DATABASE_JOURNAL_MODE
     DATABASE_SYNCHRONOUS = DATABASE_SYNCHRONOUS
+    DB_PRAGMA_SETTINGS = DB_PRAGMA_SETTINGS
+    DB_ERROR_CODES = DB_ERROR_CODES
+    DB_ERROR_MESSAGES = DB_ERROR_MESSAGES
     
     # 上传文件配置
     UPLOAD_FOLDER = UPLOAD_FOLDER
@@ -399,6 +473,7 @@ class BaseConfig:
     
     # 数据分析配置
     DATA_ANALYSIS_KEYWORDS = DATA_ANALYSIS_KEYWORDS
+    DATA_ANALYSIS = DATA_ANALYSIS
     
     # 图表配置
     CHART_DEFAULT_TYPE = CHART_DEFAULT_TYPE
@@ -476,4 +551,11 @@ class BaseConfig:
     LLM_PAYLOAD_TEMPLATE = LLM_PAYLOAD_TEMPLATE
     
     # 通用工具配置
-    UTILS = UTILS 
+    UTILS = UTILS
+
+    @staticmethod
+    def init_app(app):
+        """初始化运行时需要的目录。"""
+        os.makedirs(INSTANCE_DIR, exist_ok=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        os.makedirs(SESSION_FILE_DIR, exist_ok=True)

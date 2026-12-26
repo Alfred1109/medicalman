@@ -95,6 +95,9 @@ activate_venv() {
 
 # 检查并安装依赖
 install_dependencies() {
+    if python -c "import sys; sys.exit(sys.version_info[:2] != (3, 14))"; then
+        REQUIREMENTS_FILE="$SCRIPT_DIR/requirements-py314.txt"
+    fi
     log_info "检查项目依赖..."
     
     if [ ! -f "$REQUIREMENTS_FILE" ]; then
