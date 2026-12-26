@@ -7,6 +7,8 @@ import json
 import os
 from datetime import datetime, timedelta
 import traceback
+from pathlib import Path
+from flask import current_app, has_app_context
 from typing import Dict, List, Any, Optional, Tuple, Union
 import pandas as pd
 import numpy as np
@@ -90,8 +92,20 @@ class DemoDataGenerator:
     
     # 创建数据表（如果不存在）
     @staticmethod
+    def _require_isolated_demo():
+        if not has_app_context() or current_app.config.get('DEMO_MODE') is not True:
+            raise RuntimeError('仅允许在隔离演示库中生成样例。')
+        demo = Path(current_app.instance_path) / 'demo' / 'demonstration.sqlite3'
+        configured = current_app.config.get('DATABASE_PATH')
+        if (current_app.config.get('ENV') == 'production' or not configured
+                or demo.is_symlink() or demo.parent.is_symlink()
+                or Path(configured).resolve() != demo.resolve()):
+            raise RuntimeError('演示数据只能写入独立演示数据库。')
+
+    @staticmethod
     def create_table_if_not_exists(table_name, schema):
         """如果数据表不存在，则创建"""
+        DemoDataGenerator._require_isolated_demo()
         try:
             with get_db_connection() as conn:
                 cursor = conn.cursor()
@@ -106,8 +120,7 @@ class DemoDataGenerator:
                 return False
         except Exception as e:
             print(f"创建表 {table_name} 时出错: {str(e)}")
-            traceback.print_exc()
-            return False
+            raise
     
     # 检查表中是否有足够数据
     @staticmethod
@@ -121,12 +134,13 @@ class DemoDataGenerator:
                 return count >= min_count
         except Exception as e:
             print(f"检查表 {table_name} 数据量时出错: {str(e)}")
-            return False
+            raise
     
     # 批量插入数据
     @staticmethod
     def batch_insert(table_name, columns, data, batch_size=1000):
         """批量插入数据"""
+        DemoDataGenerator._require_isolated_demo()
         try:
             with get_db_connection() as conn:
                 cursor = conn.cursor()
@@ -146,8 +160,7 @@ class DemoDataGenerator:
                 return True
         except Exception as e:
             print(f"向表 {table_name} 批量插入数据时出错: {str(e)}")
-            traceback.print_exc()
-            return False
+            raise
     
     # 生成增长或下降趋势的数据
     @staticmethod
@@ -224,6 +237,7 @@ class DemoDataGenerator:
         """
         初始化科室分析相关数据
         """
+        cls._require_isolated_demo()
         # 创建科室工作量表
         cls.create_department_workload_table()
         
@@ -241,6 +255,7 @@ class DemoDataGenerator:
     @classmethod
     def create_department_workload_table(cls):
         """创建科室工作量表并生成数据"""
+        cls._require_isolated_demo()
         table_name = 'department_workload'
         
         # 创建表
@@ -260,7 +275,7 @@ class DemoDataGenerator:
         cls.create_table_if_not_exists(table_name, schema)
         
         # 如果数据已足够，则跳过
-        if cls.has_sufficient_data(table_name, 500):
+        if cls.has_sufficient_data(table_name, 1):
             print(f"表 {table_name} 已有足够数据")
             return
         
@@ -364,6 +379,7 @@ class DemoDataGenerator:
     @classmethod
     def create_department_efficiency_table(cls):
         """创建科室效率表并生成数据"""
+        cls._require_isolated_demo()
         table_name = 'department_efficiency'
         
         # 创建表
@@ -383,7 +399,7 @@ class DemoDataGenerator:
         cls.create_table_if_not_exists(table_name, schema)
         
         # 如果数据已足够，则跳过
-        if cls.has_sufficient_data(table_name, 500):
+        if cls.has_sufficient_data(table_name, 1):
             print(f"表 {table_name} 已有足够数据")
             return
         
@@ -478,6 +494,7 @@ class DemoDataGenerator:
     @classmethod
     def create_department_resources_table(cls):
         """创建科室资源表并生成数据"""
+        cls._require_isolated_demo()
         table_name = 'department_resources'
         
         # 创建表
@@ -497,7 +514,7 @@ class DemoDataGenerator:
         cls.create_table_if_not_exists(table_name, schema)
         
         # 如果数据已足够，则跳过
-        if cls.has_sufficient_data(table_name, 50):
+        if cls.has_sufficient_data(table_name, 1):
             print(f"表 {table_name} 已有足够数据")
             return
         
@@ -563,6 +580,7 @@ class DemoDataGenerator:
     @classmethod
     def create_department_revenue_table(cls):
         """创建科室收入表并生成数据"""
+        cls._require_isolated_demo()
         table_name = 'department_revenue'
         
         # 创建表
@@ -584,7 +602,7 @@ class DemoDataGenerator:
         cls.create_table_if_not_exists(table_name, schema)
         
         # 如果数据已足够，则跳过
-        if cls.has_sufficient_data(table_name, 500):
+        if cls.has_sufficient_data(table_name, 1):
             print(f"表 {table_name} 已有足够数据")
             return
         
@@ -700,51 +718,9 @@ class DemoDataGenerator:
     @classmethod
     def initialize_all_demo_data(cls):
         """初始化所有模块的演示数据"""
-        try:
-            print("开始初始化各模块演示数据...")
-            
-            # 初始化仪表盘数据 - 强制重新生成
-            print("\n===== 初始化仪表盘数据 =====")
-            from app.routes.dashboard_routes import initialize_demo_data, get_db_connection
-            
-            # 检查visits表是否为空，如果为空则强制重新生成数据
-            try:
-                with get_db_connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT COUNT(*) FROM visits")
-                    count = cursor.fetchone()[0]
-                    if count == 0:
-                        print("visits表为空，强制重新生成数据...")
-                        # 删除visits表以重新创建
-                        cursor.execute("DROP TABLE IF EXISTS visits")
-                        conn.commit()
-                        initialize_demo_data(force=True)
-                    else:
-                        print(f"visits表中已有{count}条记录")
-                        initialize_demo_data()
-            except Exception as e:
-                print(f"检查visits表时出错: {str(e)}")
-                # 如果出错，强制重新生成
-                initialize_demo_data(force=True)
-            
-            # 初始化科室分析数据
-            print("\n===== 初始化科室分析数据 =====")
-            cls.initialize_department_analysis_data()
-            
-            # TODO: 添加其他模块的数据初始化
-            # 初始化财务分析数据
-            
-            # 初始化患者分析数据
-            
-            # 初始化医生绩效数据
-            
-            # 初始化DRG分析数据
-            
-            # 初始化预警数据
-            
-            print("\n所有演示数据初始化完成！")
-            return True
-        except Exception as e:
-            print(f"初始化演示数据时出错: {str(e)}")
-            traceback.print_exc()
-            return False 
+        cls._require_isolated_demo()
+        from app.routes.dashboard_routes import initialize_demo_data
+        if not initialize_demo_data():
+            raise RuntimeError('仪表盘演示数据初始化失败。')
+        cls.initialize_department_analysis_data()
+        return True

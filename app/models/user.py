@@ -25,8 +25,12 @@ class User(UserMixin, db.Model):
         self.username = username
         self.email = email
         self.department = department
-        self.is_admin = is_admin
-        self.role = role
+        self.role = 'admin' if is_admin and role == 'user' else role
+
+    @property
+    def is_admin(self):
+        """兼容旧代码中的管理员判断。"""
+        return self.role == 'admin'
     
     def set_password(self, password):
         """设置密码"""
@@ -40,7 +44,9 @@ class User(UserMixin, db.Model):
         """检查用户是否具有特定权限"""
         if self.is_admin:  # 管理员拥有所有权限
             return True
-        return permission in self.permissions.split(',')
+        raw_permissions = getattr(self, 'permissions', '') or ''
+        permissions = {item.strip() for item in raw_permissions.split(',') if item.strip()}
+        return permission in permissions
     
     @staticmethod
     def hash_password(password: str) -> str:
@@ -119,7 +125,7 @@ class User(UserMixin, db.Model):
         返回:
             用户对象，如果不存在则返回None
         """
-        return cls.query.get(user_id)
+        return db.session.get(cls, user_id)
     
     def save(self) -> bool:
         """
@@ -164,4 +170,4 @@ class User(UserMixin, db.Model):
 @login_manager.user_loader
 def load_user(user_id):
     """加载用户对象"""
-    return User.query.get(int(user_id)) 
+    return db.session.get(User, int(user_id))

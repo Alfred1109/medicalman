@@ -10,12 +10,12 @@
 {% block page_title %}财务分析{% endblock %}
 
 {% block page_actions %}
-<button class="btn btn-outline-primary">
-    <i class="fas fa-download me-1"></i> 导出报告
+<button class="btn btn-outline-primary" id="export-finance" type="button">
+    <i class="fas fa-download me-1"></i> 导出数据
 </button>
-<button class="btn btn-primary">
-    <i class="fas fa-plus me-1"></i> 新建分析
-</button>
+<a class="btn btn-primary" href="{{ url_for('ai_chat.index') }}">
+    <i class="fas fa-plus me-1"></i> 智能分析
+</a>
 {% endblock %}
 
 {% block styles %}
@@ -38,6 +38,7 @@
         
         .analysis-tabs {
             display: flex;
+            flex-wrap: wrap;
             border-bottom: 1px solid var(--border-color);
             margin-bottom: var(--spacing-lg);
         }
@@ -209,6 +210,14 @@
         }
         }
         
+    .analysis-chart { min-width: 0; }
+    .analysis-chart:fullscreen .chart-container { height: calc(100vh - 96px); }
+    .chart-action { border: 0; }
+    .analysis-tab { white-space: nowrap; }
+    @media (max-width: 767px) {
+        .analysis-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .analysis-tab { padding: 10px 4px; text-align: center; }
+    }
     @media (max-width: 576px) {
         .stat-cards {
             grid-template-columns: 1fr;
@@ -219,82 +228,21 @@
 
 {% block content %}
 <div class="filter-panel">
-    <div class="filter-row">
-        <div class="filter-item">
-            <span class="filter-label">时间范围</span>
-            <select class="form-select">
-                <option selected>近30天</option>
-                <option>近90天</option>
-                <option>今年</option>
-                <option>去年</option>
-                <option>自定义</option>
-            </select>
-        </div>
-        
-        <div class="filter-item">
-            <span class="filter-label">科室</span>
-            <select class="form-select">
-                <option selected>所有科室</option>
-                <option>内科</option>
-                <option>外科</option>
-                <option>妇产科</option>
-                <option>儿科</option>
-                <option>眼科</option>
-                        </select>
-                    </div>
-                    
-        <div class="filter-item">
-            <span class="filter-label">收支类型</span>
-            <select class="form-select">
-                <option selected>全部</option>
-                <option>收入</option>
-                <option>支出</option>
-                        </select>
-                    </div>
-                </div>
-                
-                <div class="filter-actions">
-        <button class="btn btn-outline-primary">重置</button>
-                    <button class="btn btn-primary">应用筛选</button>
-                </div>
-            </div>
-            
-<div class="stat-cards">
-                <div class="stat-card">
-                    <div class="stat-title">总收入</div>
-        <div class="stat-value">¥3,245,670</div>
-                    <div class="stat-change positive">
-                        <i class="fas fa-arrow-up"></i> 12.5% 较上月
-                    </div>
-                </div>
-                
-                <div class="stat-card">
-                    <div class="stat-title">总支出</div>
-        <div class="stat-value">¥2,156,410</div>
-                    <div class="stat-change negative">
-                        <i class="fas fa-arrow-up"></i> 8.3% 较上月
-                    </div>
-                </div>
-                
-                <div class="stat-card">
-                    <div class="stat-title">利润</div>
-                    <div class="stat-value">¥1,089,260</div>
-                    <div class="stat-change positive">
-                        <i class="fas fa-arrow-up"></i> 15.2% 较上月
-                    </div>
-                </div>
-                
-                <div class="stat-card">
-                    <div class="stat-title">利润率</div>
-                    <div class="stat-value">33.6%</div>
-                    <div class="stat-change positive">
-                        <i class="fas fa-arrow-up"></i> 2.1% 较上月
-                    </div>
-                </div>
-            </div>
-            
+    <form id="finance-filter" class="filter-row">
+        <div class="filter-item"><label class="filter-label" for="finance-start">开始日期</label><input class="form-control" id="finance-start" type="date" required></div>
+        <div class="filter-item"><label class="filter-label" for="finance-end">结束日期</label><input class="form-control" id="finance-end" type="date" required></div>
+        <div class="filter-actions"><button class="btn btn-primary" type="submit">查询</button></div>
+    </form>
+    <p id="finance-status" role="status" aria-live="polite">正在读取财务数据…</p>
+    <p>收支仅统计财务汇总表中已入库的金额。月份缺失、收支不全或日期无效时不计算差额。</p>
+    <div class="stat-cards">
+        <div class="stat-card"><div class="stat-title">已记录收入</div><div class="stat-value" id="metric-totalRevenue">—</div></div>
+        <div class="stat-card"><div class="stat-title">已记录支出</div><div class="stat-value" id="metric-totalExpense">—</div></div>
+        <div class="stat-card"><div class="stat-title">收支差额</div><div class="stat-value" id="metric-balance">—</div></div>
+        <div class="stat-card"><div class="stat-title">收入减支出占收入比例</div><div class="stat-value" id="metric-balanceRate">—</div></div>
+    </div>
             <div class="analysis-tabs">
-                <div class="analysis-tab"><a href="{{ url_for('analytics.department_analysis') }}" style="color: inherit; text-decoration: none;">运营概览</a></div>
+                <div class="analysis-tab"><a href="{{ url_for('dashboard.index') }}" style="color: inherit; text-decoration: none;">运营概览</a></div>
                 <div class="analysis-tab"><a href="{{ url_for('analytics.department_analysis') }}" style="color: inherit; text-decoration: none;">科室分析</a></div>
                 <div class="analysis-tab"><a href="{{ url_for('analytics.doctor_performance') }}" style="color: inherit; text-decoration: none;">医生绩效</a></div>
                 <div class="analysis-tab"><a href="{{ url_for('analytics.patient_analysis') }}" style="color: inherit; text-decoration: none;">患者分析</a></div>
@@ -306,14 +254,14 @@
 <div class="analysis-grid">
     <div class="analysis-chart">
         <div class="chart-header">
-            <h3 class="chart-title">收入趋势</h3>
+            <h3 class="chart-title">收支趋势</h3>
             <div class="chart-actions">
-                <span class="chart-action" title="下载">
+                <button class="chart-action" type="button" title="下载" aria-label="下载图表" data-action="download">
                     <i class="fas fa-download"></i>
-                </span>
-                <span class="chart-action" title="全屏">
+                </button>
+                <button class="chart-action" type="button" title="全屏" aria-label="全屏图表" data-action="expand">
                     <i class="fas fa-expand"></i>
-                </span>
+                </button>
             </div>
         </div>
         <div class="chart-container" id="revenue-trend-chart">
@@ -325,12 +273,12 @@
         <div class="chart-header">
             <h3 class="chart-title">收入构成</h3>
             <div class="chart-actions">
-                <span class="chart-action" title="下载">
+                <button class="chart-action" type="button" title="下载" aria-label="下载图表" data-action="download">
                     <i class="fas fa-download"></i>
-                </span>
-                <span class="chart-action" title="全屏">
+                </button>
+                <button class="chart-action" type="button" title="全屏" aria-label="全屏图表" data-action="expand">
                     <i class="fas fa-expand"></i>
-                </span>
+                </button>
             </div>
         </div>
         <div class="chart-container" id="revenue-composition-chart">
@@ -342,12 +290,12 @@
         <div class="chart-header">
             <h3 class="chart-title">科室财务对比</h3>
             <div class="chart-actions">
-                <span class="chart-action" title="下载">
+                <button class="chart-action" type="button" title="下载" aria-label="下载图表" data-action="download">
                     <i class="fas fa-download"></i>
-                </span>
-                <span class="chart-action" title="全屏">
+                </button>
+                <button class="chart-action" type="button" title="全屏" aria-label="全屏图表" data-action="expand">
                     <i class="fas fa-expand"></i>
-                </span>
+                </button>
             </div>
         </div>
         <div class="chart-container" id="department-finance-chart">

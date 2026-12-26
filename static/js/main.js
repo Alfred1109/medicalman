@@ -192,7 +192,7 @@ function getFileIcon(fileName) {
 }
 
 // 页面初始化
-$(document).ready(function() {
+if (window.jQuery) $(document).ready(function() {
     // 页面加载完成后隐藏加载动画
     $('#page-loader').fadeOut();
     
@@ -205,23 +205,6 @@ $(document).ready(function() {
         const theme = $(this).data('theme');
         setTheme(theme);
     });
-    
-    // 移动端侧边栏处理
-    const sidebarMenu = document.getElementById('sidebarMenu');
-    if (sidebarMenu) {
-        // 在小屏幕上点击菜单项后自动关闭侧边栏
-        const menuLinks = sidebarMenu.querySelectorAll('.list-group-item-action');
-        menuLinks.forEach(link => {
-            link.addEventListener('click', function() {
-                if (window.innerWidth < 992) {
-                    const bsOffcanvas = bootstrap.Offcanvas.getInstance(sidebarMenu);
-                    if (bsOffcanvas) {
-                        bsOffcanvas.hide();
-                    }
-                }
-            });
-        });
-    }
 });
 
 // 立即执行清除重复标题
@@ -305,25 +288,29 @@ function initMobileMenu() {
     const menuToggle = document.querySelector('.navbar-toggler');
     const sidebar = document.getElementById('sidebarMenu');
     
-    if (menuToggle && sidebar) {
-        menuToggle.addEventListener('click', function() {
-            sidebar.classList.toggle('show');
-        });
-        
-        // 点击内容区域时关闭菜单
-        document.querySelector('.content-wrapper').addEventListener('click', function() {
-            if (window.innerWidth < 992 && sidebar.classList.contains('show')) {
-                sidebar.classList.remove('show');
-            }
-        });
-        
-        // 监听窗口大小变化
-        window.addEventListener('resize', function() {
-            if (window.innerWidth >= 992) {
-                sidebar.classList.remove('show');
-            }
-        });
+    if (!menuToggle || !sidebar) return;
+    const mobile = window.matchMedia('(max-width: 991.98px)');
+    const close = sidebar.querySelector('.btn-close');
+    function setOpen(open, restoreFocus = false) {
+        const visible = mobile.matches && open;
+        sidebar.classList.toggle('show', visible);
+        sidebar.inert = mobile.matches && !visible;
+        menuToggle.setAttribute('aria-expanded', String(visible));
+        if (visible) close?.focus();
+        else if (restoreFocus && mobile.matches) menuToggle.focus();
     }
+    if (!window.bootstrap) menuToggle.querySelector('.navbar-toggler-icon').textContent = '☰';
+    setOpen(false);
+    menuToggle.addEventListener('click', () => setOpen(!sidebar.classList.contains('show')));
+    close?.addEventListener('click', () => setOpen(false, true));
+    document.addEventListener('click', event => {
+        if (!sidebar.classList.contains('show') || menuToggle.contains(event.target)) return;
+        if (!sidebar.contains(event.target) || event.target.closest('a')) setOpen(false);
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && sidebar.classList.contains('show')) setOpen(false, true);
+    });
+    mobile.addEventListener('change', () => setOpen(false));
 }
 
 // 初始化页面加载器

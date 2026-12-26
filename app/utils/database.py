@@ -8,7 +8,7 @@ from typing import Dict, List, Any, Optional, Tuple, Union, Callable
 from contextlib import contextmanager
 import time
 import logging
-from flask import current_app
+from flask import current_app, has_app_context
 import pandas as pd
 import traceback
 
@@ -27,7 +27,7 @@ def get_db_connection():
     """
     try:
         # 从应用配置中获取数据库路径
-        database_path = config.DATABASE_PATH
+        database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
         
         # 确保数据库文件所在目录存在
         os.makedirs(os.path.dirname(database_path), exist_ok=True)
@@ -106,7 +106,7 @@ def transaction():
     """
     conn = None
     try:
-        database_path = config.DATABASE_PATH
+        database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
         conn = sqlite3.connect(database_path)
         conn.row_factory = sqlite3.Row
         
@@ -320,7 +320,7 @@ def init_database(schema_file: str = None) -> bool:
     """
     try:
         # 从应用配置中获取数据库路径
-        database_path = config.DATABASE_PATH
+        database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
         
         # 确保目录存在
         os.makedirs(os.path.dirname(database_path), exist_ok=True)
@@ -337,6 +337,8 @@ def init_database(schema_file: str = None) -> bool:
                 schema = f.read()
             conn.executescript(schema)
         else:
+            if not has_app_context() or not current_app.config.get("DEMO_MODE"):
+                raise ValueError("业务库禁止自动创建演示数据。")
             # 否则创建必要的表结构
             create_mock_tables(conn)
             
@@ -1187,7 +1189,7 @@ def connect_db():
         数据库连接对象
     """
     # 从应用配置中获取数据库路径
-    database_path = config.DATABASE_PATH
+    database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
     
     # 确保数据库文件所在目录存在
     os.makedirs(os.path.dirname(database_path), exist_ok=True)
@@ -1306,7 +1308,7 @@ def execute_many(query: str, params_list: list):
         params_list: 参数列表
     """
     try:
-        database_path = config.DATABASE_PATH
+        database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
         conn = sqlite3.connect(database_path)
         cursor = conn.cursor()
         cursor.executemany(query, params_list)
@@ -1331,7 +1333,7 @@ def execute_transaction(queries: list):
         queries: 查询列表，每个元素是(query, params)元组
     """
     try:
-        database_path = config.DATABASE_PATH
+        database_path = current_app.config['DATABASE_PATH'] if has_app_context() else config.DATABASE_PATH
         conn = sqlite3.connect(database_path)
         cursor = conn.cursor()
         

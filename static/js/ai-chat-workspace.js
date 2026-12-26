@@ -1,0 +1,473 @@
+(() => {
+  'use strict';
+
+  const $ = (selector) => document.querySelector(selector);
+  const form = $('#chat-form');
+  if (!form) return;
+
+  // The public shell can load without its optional CDN scripts.
+  const loader = $('#page-loader');
+  if (loader) loader.style.display = 'none';
+  const messages = $('#chat-messages');
+  const input = $('#chat-input');
+  const send = $('#send-button');
+  const cancel = $('#cancel-button');
+  const status = $('#form-status');
+  const filesList = $('#uploaded-files');
+  const fileInput = $('#file-input');
+  const historyDialog = $('#history-dialog');
+  const historyList = $('#history-list');
+  const exportButton = $('#export-button');
+  const printButton = $('#print-report-button');
+  const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+
+  let chatId = null;
+  let runs = [];
+  let uploads = [];
+  let activeRun = null;
+  let polling = null;
+  let generation = 0;
+  let sending = false;
+  let uploading = false;
+  let pendingSubmission = null;
+
+  const labels = {
+    queued: '等待处理', running: '正在分析', completed: '分析完成',
+    failed: '分析未完成', cancelled: '已停止', needs_input: '需要补充信息',
+    no_data: '暂无数据'
+  };
+  const runningStatuses = new Set(['queued', 'running']);
+  const node = (tag, className, value) => {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (value !== undefined && value !== null) element.textContent = String(value);
+    return element;
+  };
+  const button = (text, action) => {
+    const element = node('button', '', text);
+    element.type = 'button';
+    element.addEventListener('click', action);
+    return element;
+  };
+  const displayValue = (value) => value === null || value === undefined ? '—' : String(value);
+  const report = (text) => { status.textContent = text || ''; };
+
+  function rememberChat() {
+    try {
+      if (chatId) sessionStorage.setItem('medicalman.active-chat', chatId);
+      else sessionStorage.removeItem('medicalman.active-chat');
+    } catch (_) { /* Browsers may disable storage. */ }
+    exportButton.disabled = !chatId || Boolean(activeRun);
+    printButton.disabled = !chatId || Boolean(activeRun);
+  }
+
+  async function request(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (csrf) headers.set('X-CSRFToken', csrf);
+    if (options.json !== undefined) headers.set('Content-Type', 'application/json');
+    const response = await fetch(path, {
+      method: options.method || 'GET', credentials: 'same-origin', headers,
+      body: options.json !== undefined ? JSON.stringify(options.json) : options.body
+    });
+    let result;
+    try { result = await response.json(); }
+    catch (_) { throw new Error(response.status === 401 ? '登录已失效，请重新登录。' : '服务返回异常，请稍后重试。'); }
+    if (!response.ok || (result.success === false && !(result.run_id && result.status))) {
+      throw new Error(result.message || result.error || '请求未完成，请稍后重试。');
+    }
+    return result;
+  }
+
+  function setBusy() {
+    const busy = sending || Boolean(activeRun) || uploading;
+    send.disabled = busy;
+    input.disabled = busy;
+    cancel.hidden = !activeRun;
+    cancel.disabled = !activeRun;
+    $('#knowledge-enabled').disabled = busy;
+    fileInput.disabled = busy;
+    filesList.querySelectorAll('button').forEach((item) => { item.disabled = busy; });
+    $('#new-chat').disabled = sending || uploading;
+    $('#history-button').disabled = sending || uploading;
+  }
+
+  function updateRun(run) {
+    if (!run || !run.run_id) return;
+    const index = runs.findIndex((item) => item.run_id === run.run_id);
+    if (index < 0) runs.push(run);
+    else runs[index] = run;
+    if (run.chat_id) chatId = run.chat_id;
+    const running = [...runs].reverse().find((item) => runningStatuses.has(item.status));
+    activeRun = running ? running.run_id : null;
+    rememberChat();
+    render();
+    setBusy();
+  }
+
+  function addList(parent, className, values) {
+    if (!Array.isArray(values) || !values.length) return;
+    const list = node('ul', className);
+    values.forEach((value) => list.appendChild(node('li', '', value)));
+    parent.appendChild(list);
+  }
+
+  function addTable(parent, data, defaultTitle) {
+    const headers = Array.isArray(data?.headers) ? data.headers : [];
+    const rows = Array.isArray(data?.rows) ? data.rows : [];
+    if (!headers.length || !rows.length) return;
+    const wrap = node('div', 'analysis-table-wrap');
+    const table = node('table', 'analysis-table');
+    table.setAttribute('aria-label', data.title || defaultTitle || '分析结果');
+    if (data.title) table.appendChild(node('caption', '', data.title));
+    const head = node('thead');
+    const header = node('tr');
+    headers.forEach((value) => header.appendChild(node('th', '', displayValue(value))));
+    head.appendChild(header);
+    const body = node('tbody');
+    rows.forEach((row) => {
+      const tr = node('tr');
+      (Array.isArray(row) ? row : []).forEach((value) => tr.appendChild(node('td', '', displayValue(value))));
+      body.appendChild(tr);
+    });
+    table.append(head, body);
+    wrap.appendChild(table);
+    parent.appendChild(wrap);
+  }
+
+  function addChart(parent, chart) {
+    const points = Array.isArray(chart?.points) ? chart.points.filter((p) => p && p.value !== null && p.value !== undefined && Number.isFinite(Number(p.value))) : [];
+    if (!points.length) return;
+    const section = node('section', 'analysis-chart');
+    const title = chart.title || '指标变化';
+    section.appendChild(node('h4', '', title));
+    const unit = chart.unit || '';
+    section.appendChild(node('p', '', unit ? `单位：${unit}` : '数值以结果表为准'));
+    // For negative values, a one-sided bar would misrepresent the baseline.
+    if (points.every((point) => Number(point.value) >= 0)) {
+      const max = Math.max(...points.map((point) => Number(point.value)), 0);
+      const bars = node('div', 'analysis-chart-bars');
+      points.forEach((point) => {
+        const name = [point.period, point.department].filter(Boolean).join(' · ') || '合计';
+        const row = node('div', 'analysis-chart-row');
+        const track = node('div', 'analysis-chart-track');
+        const bar = node('div', 'analysis-chart-bar');
+        bar.style.width = `${max ? (Number(point.value) / max) * 100 : 0}%`;
+        track.appendChild(bar);
+        row.append(node('span', '', name), track, node('span', '', `${displayValue(point.value)}${unit}`));
+        bars.appendChild(row);
+      });
+      section.appendChild(bars);
+    }
+    const details = node('details', 'analysis-evidence');
+    details.appendChild(node('summary', '', '查看图表数据'));
+    addTable(details, {headers:['时间', '科室', `数值${unit ? `（${unit}）` : ''}`], rows:points.map((p) => [p.period || '合计', p.department || '全部', p.value])}, title);
+    section.appendChild(details);
+    parent.appendChild(section);
+  }
+
+  async function action(run, suffix, payload, source) {
+    source.disabled = true;
+    report('');
+    const expected = generation;
+    try {
+      const result = await request(`/chat/runs/${encodeURIComponent(run.run_id)}/${suffix}`, {method:'POST', json:payload || {}});
+      if (expected !== generation) return;
+      updateRun(result);
+      if (runningStatuses.has(result.status)) startPolling(result.run_id);
+      else if (suffix === 'feedback' || suffix === 'watch') {
+        const actions = [...messages.querySelectorAll('.analysis-message.assistant')][runs.findIndex(r => r.run_id === result.run_id)];
+        actions?.querySelectorAll('.analysis-result-actions button')[suffix === 'watch' ? 2 : payload.rating === 'incorrect' ? 1 : 0]?.focus();
+      }
+    } catch (error) { report(error.message); source.disabled = false; }
+  }
+
+  function renderRun(run) {
+    const question = node('article', 'analysis-message user');
+    const questionHeading = node('div', 'analysis-message-heading');
+    questionHeading.appendChild(node('strong', '', '您'));
+    question.append(questionHeading, node('p', 'analysis-message-content analysis-message-text', run.query || ''));
+    messages.appendChild(question);
+
+    const result = node('article', 'analysis-message assistant');
+    const heading = node('div', 'analysis-message-heading');
+    const label = run.status === 'no_data' && Object.keys(run.values || {}).length ? '部分结果' : labels[run.status];
+    heading.append(node('strong', '', '分析助手'), node('span', `analysis-status ${run.status || ''}`, label || '状态未知'));
+    const content = node('div', 'analysis-message-content');
+    const mainText = run.answer || run.message || (run.status === 'queued' ? '任务已提交，正在等待处理。' : run.status === 'running' ? '正在分析，请稍候。' : '暂无结果。');
+    content.appendChild(node('p', 'analysis-message-text', mainText));
+    addList(content, 'analysis-steps', runningStatuses.has(run.status) ? run.steps : []);
+    addList(content, 'analysis-warnings', run.warnings);
+    (Array.isArray(run.charts) ? run.charts : []).forEach((chart) => addChart(content, chart));
+    const tables = Array.isArray(run.tables) ? run.tables : [];
+    const citations = Array.isArray(run.citations) ? run.citations : [];
+    if (tables.length || citations.length || (Array.isArray(run.steps) && run.steps.length && !runningStatuses.has(run.status))) {
+      const details = node('details', 'analysis-evidence');
+      details.appendChild(node('summary', '', '查看分析依据'));
+      addList(details, 'analysis-citations', citations);
+      addList(details, 'analysis-steps', run.steps);
+      tables.forEach((table) => addTable(details, table));
+      content.appendChild(details);
+    }
+    const actions = node('div', 'analysis-result-actions');
+    if (['failed', 'cancelled'].includes(run.status)) {
+      const retry = button('继续分析', () => action(run, 'resume', {}, retry));
+      actions.appendChild(retry);
+    }
+    if (run.status === 'completed') {
+      for (const [rating, text] of [['useful', '有帮助'], ['incorrect', '结果有误']]) {
+        const feedback = button(text, () => action(run, 'feedback', {rating:run.feedback === rating ? null : rating}, feedback));
+        feedback.setAttribute('aria-pressed', String(run.feedback === rating));
+        actions.appendChild(feedback);
+      }
+      if (run.can_watch) {
+        const watch = button(run.watching ? '停止跟踪' : '跟踪月度变化', () => action(run, 'watch', {enabled:!run.watching}, watch));
+        watch.setAttribute('aria-pressed', String(Boolean(run.watching)));
+        actions.appendChild(watch);
+      }
+    }
+    if (actions.childElementCount) content.appendChild(actions);
+    if (run.feedback === 'useful' && run.can_watch) {
+      content.appendChild(node('p', 'analysis-form-status', '以后输入“按上次有帮助的口径”，可复用最近一次认可的指标和范围。'));
+    }
+    if (run.watching) {
+      content.appendChild(node('p', 'analysis-form-status', '每月在本对话比较最近两个完整月，变化达到 20% 时会提示核对。'));
+    }
+    result.append(heading, content);
+    messages.appendChild(result);
+  }
+
+  function render() {
+    const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100;
+    const welcome = $('#chat-welcome');
+    if (welcome) welcome.hidden = runs.length > 0;
+    messages.querySelectorAll('.analysis-message').forEach((item) => item.remove());
+    runs.forEach(renderRun);
+    if (nearBottom || runs.length === 1) messages.scrollTop = messages.scrollHeight;
+  }
+
+  function startPolling(runId) {
+    clearTimeout(polling);
+    const expected = generation;
+    const poll = async () => {
+      if (expected !== generation) return;
+      try {
+        const result = await request(`/chat/runs/${encodeURIComponent(runId)}`);
+        if (expected !== generation) return;
+        updateRun(result);
+        if (runningStatuses.has(result.status)) polling = setTimeout(poll, 1200);
+        else report('');
+      } catch (error) {
+        if (expected !== generation) return;
+        report(`暂时无法获取进度：${error.message} 正在重试。`);
+        polling = setTimeout(poll, 5000);
+      }
+    };
+    polling = setTimeout(poll, 700);
+  }
+
+  function randomId() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const query = input.value.trim();
+    if (!query || sending || uploading || activeRun) return;
+    const payload = {message:query, background:true, attachments:uploads.map((file) => file.id), knowledge_settings:{enabled:$('#knowledge-enabled').checked}};
+    if (chatId) payload.chat_id = chatId;
+    const signature = JSON.stringify(payload);
+    if (!pendingSubmission || pendingSubmission.signature !== signature) pendingSubmission = {signature, id:randomId()};
+    payload.request_id = pendingSubmission.id;
+    const expected = generation;
+    sending = true;
+    setBusy();
+    report('正在提交分析…');
+    try {
+      const run = await request('/chat/query', {method:'POST', json:payload});
+      if (expected !== generation) return;
+      pendingSubmission = null;
+      input.value = '';
+      updateRun(run);
+      report('');
+      if (runningStatuses.has(run.status)) startPolling(run.run_id);
+    } catch (error) {
+      if (expected !== generation) return;
+      report(`提交未确认：${error.message} 可以再次发送。`);
+    } finally {
+      sending = false;
+      setBusy();
+      if (!activeRun) input.focus();
+    }
+  });
+
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  document.querySelectorAll('[data-suggestion]').forEach((suggestion) => suggestion.addEventListener('click', () => {
+    input.value = suggestion.dataset.suggestion;
+    input.focus();
+  }));
+
+  cancel.addEventListener('click', async () => {
+    if (!activeRun) return;
+    const expected = generation;
+    cancel.disabled = true;
+    try {
+      const result = await request(`/chat/runs/${encodeURIComponent(activeRun)}/cancel`, {method:'POST', json:{}});
+      if (expected !== generation) return;
+      if (!runningStatuses.has(result.status)) generation += 1;
+      updateRun(result);
+      if (runningStatuses.has(result.status)) startPolling(result.run_id);
+      else clearTimeout(polling);
+      report('');
+    } catch (error) { if (expected === generation) { report(`停止未确认：${error.message}`); cancel.disabled = false; } }
+  });
+
+  function renderFiles() {
+    filesList.replaceChildren();
+    uploads.forEach((file) => {
+      const li = node('li');
+      li.appendChild(node('span', '', file.name));
+      const remove = button('移除', async () => {
+        remove.disabled = true;
+        try {
+          await request(`/chat/uploads/${encodeURIComponent(file.id)}`, {method:'DELETE'});
+          uploads = uploads.filter((item) => item.id !== file.id);
+          renderFiles();
+        } catch (error) { report(error.message); remove.disabled = false; }
+      });
+      remove.setAttribute('aria-label', `移除文件 ${file.name}`);
+      remove.disabled = sending || Boolean(activeRun);
+      li.appendChild(remove);
+      filesList.appendChild(li);
+    });
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const selected = Array.from(fileInput.files || []);
+    const expected = generation;
+    fileInput.value = '';
+    if (!selected.length) return;
+    if (uploads.length + selected.length > 10) { report('一次最多添加 10 个文件。'); return; }
+    uploading = true;
+    setBusy();
+    for (const file of selected) {
+      report(`正在添加 ${file.name}…`);
+      const body = new FormData();
+      body.append('file', file);
+      try {
+        const result = await request('/chat/upload', {method:'POST', body});
+        if (expected !== generation) return;
+        if (!result.id) throw new Error('服务器没有返回文件标识。');
+        uploads.push({id:result.id, name:result.name || file.name});
+        renderFiles();
+        report('文件已添加。');
+      } catch (error) { if (expected !== generation) return; report(`${file.name} 添加失败：${error.message}`); }
+    }
+    uploading = false;
+    setBusy();
+  });
+
+  async function openHistory() {
+    historyList.textContent = '正在加载历史记录…';
+    if (typeof historyDialog.showModal === 'function') historyDialog.showModal();
+    else historyDialog.setAttribute('open', '');
+    try {
+      const result = await request('/chat/history');
+      historyList.replaceChildren();
+      if (!Array.isArray(result.chats) || !result.chats.length) {
+        historyList.textContent = '还没有历史记录。';
+        return;
+      }
+      result.chats.forEach((chat) => {
+        const row = node('div', 'analysis-history-row');
+        const item = button('', async () => {
+          item.disabled = true;
+          try { await loadChat(chat.chat_id); historyDialog.close(); }
+          catch (error) { historyList.prepend(node('p', '', error.message)); item.disabled = false; }
+        });
+        item.append(node('strong', '', chat.title || '未命名对话'), node('small', '', chat.updated_at || ''));
+        const remove = button('删除', async () => {
+          if (!window.confirm(`确定删除“${chat.title || '未命名对话'}”？删除后无法恢复。`)) return;
+          remove.disabled = true;
+          try {
+            await request(`/chat/history/${encodeURIComponent(chat.chat_id)}`, {method:'DELETE'});
+            row.remove();
+            if (chat.chat_id === chatId) {
+              generation += 1;
+              clearTimeout(polling);
+              chatId = null;
+              runs = [];
+              activeRun = null;
+              pendingSubmission = null;
+              rememberChat();
+              render();
+              setBusy();
+            }
+            if (!historyList.children.length) historyList.textContent = '还没有历史记录。';
+          } catch (error) { historyList.prepend(node('p', '', `删除未完成：${error.message}`)); remove.disabled = false; }
+        });
+        remove.className = 'analysis-history-delete';
+        remove.setAttribute('aria-label', `删除对话 ${chat.title || '未命名对话'}`);
+        row.append(item, remove);
+        historyList.appendChild(row);
+      });
+    } catch (error) { historyList.textContent = `加载失败：${error.message}`; }
+  }
+
+  async function loadChat(id) {
+    const result = await request(`/chat/history/${encodeURIComponent(id)}`);
+    generation += 1;
+    clearTimeout(polling);
+    chatId = id;
+    runs = Array.isArray(result.runs) ? result.runs : [];
+    activeRun = null;
+    pendingSubmission = null;
+    uploads = [];
+    renderFiles();
+    const running = [...runs].reverse().find((run) => runningStatuses.has(run.status));
+    if (running) activeRun = running.run_id;
+    rememberChat();
+    render();
+    setBusy();
+    report('');
+    if (running) startPolling(running.run_id);
+  }
+
+  $('#history-button').addEventListener('click', openHistory);
+  $('#history-close').addEventListener('click', () => historyDialog.close());
+  $('#new-chat').addEventListener('click', () => {
+    generation += 1;
+    clearTimeout(polling);
+    chatId = null;
+    runs = [];
+    activeRun = null;
+    sending = false;
+    pendingSubmission = null;
+    uploads = [];
+    input.value = '';
+    renderFiles();
+    rememberChat();
+    render();
+    setBusy();
+    report('已开始新对话。历史记录可在上方查看。');
+    input.focus();
+  });
+  exportButton.addEventListener('click', () => {
+    if (chatId) window.location.href = `/chat/export_chat_report?chat_id=${encodeURIComponent(chatId)}`;
+  });
+  printButton.addEventListener('click', () => {
+    if (chatId) window.open(`/chat/export_chat_report?chat_id=${encodeURIComponent(chatId)}&format=html`, '_blank', 'noopener');
+  });
+
+  try {
+    const saved = sessionStorage.getItem('medicalman.active-chat');
+    if (saved) loadChat(saved).catch((error) => report(`无法恢复上次对话：${error.message}`));
+  } catch (_) { /* Storage is optional. */ }
+  setBusy();
+})();

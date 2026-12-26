@@ -25,7 +25,7 @@ from app import YDATA_PROFILING_AVAILABLE
 if YDATA_PROFILING_AVAILABLE:
     from ydata_profiling import ProfileReport  # 替代pandas_profiling
 
-from app.utils.database import execute_query_to_dataframe
+from app.services.safe_query import read_query
 
 class DataAnalyzer:
     """
@@ -83,7 +83,7 @@ class DataAnalyzer:
                 return "<p>未安装ydata_profiling包，数据分析报告功能不可用</p>"
                 
             # 执行查询
-            df = execute_query_to_dataframe(query, params)
+            df = pd.DataFrame(read_query(query, params or ()))
             
             if df.empty:
                 return "<p>查询结果为空，无法生成报告</p>"
@@ -169,173 +169,70 @@ class DataAnalyzer:
             return None
 
     @staticmethod
-    def analyze_outpatient_trends(df, time_column=None, value_column=None, groupby_column=None):
-        """
-        分析门诊量趋势
-        
-        参数:
-            df: DataFrame数据
-            time_column: 时间列名
-            value_column: 数值列名
-            groupby_column: 分组列名
-            
-        返回:
-            分析结果字典
-        """
-        try:
-            if df.empty:
-                return {"error": "数据为空"}
-            
-            # 使用默认列名
-            if time_column is None:
-                time_column = config.DATA_ANALYSIS['default_columns']['date']
-            if value_column is None:
-                value_column = config.DATA_ANALYSIS['default_columns']['value']
-            
-            # 确保时间列为日期类型
-            df[time_column] = pd.to_datetime(df[time_column])
-            
-            # 添加年月列
-            df[config.DATA_ANALYSIS['default_columns']['year_month']] = df[time_column].dt.strftime('%Y-%m')
-            
-            # 按年月汇总
-            if groupby_column:
-                monthly_data = df.groupby([groupby_column, config.DATA_ANALYSIS['default_columns']['year_month']])[value_column].sum().reset_index()
-                
-                # 计算各分组的趋势指标
-                results = {}
-                for group in monthly_data[groupby_column].unique():
-                    group_data = monthly_data[monthly_data[groupby_column] == group]
-                    
-                    # 计算总量、均值、最大值、最小值、增长率
-                    total = group_data[value_column].sum()
-                    avg = group_data[value_column].mean()
-                    max_val = group_data[value_column].max()
-                    min_val = group_data[value_column].min()
-                    
-                    # 计算环比增长率
-                    group_data = group_data.sort_values(config.DATA_ANALYSIS['default_columns']['year_month'])
-                    group_data['增长率'] = group_data[value_column].pct_change() * config.DATA_ANALYSIS['trend']['growth_rate']['multiplier']
-                    
-                    last_month_growth = None
-                    if len(group_data) >= 2:
-                        last_month_growth = group_data['增长率'].iloc[-1]
-                    
-                    results[group] = {
-                        "总量": total,
-                        "平均量": avg,
-                        "最大量": max_val,
-                        "最小量": min_val,
-                        "最近环比增长率": last_month_growth
-                    }
-                
-                return {
-                    "分组分析": results,
-                    "原始数据": monthly_data.to_dict('records')
-                }
-            else:
-                monthly_data = df.groupby(config.DATA_ANALYSIS['default_columns']['year_month'])[value_column].sum().reset_index()
-                
-                # 计算总量、均值、最大值、最小值
-                total = monthly_data[value_column].sum()
-                avg = monthly_data[value_column].mean()
-                max_val = monthly_data[value_column].max()
-                min_val = monthly_data[value_column].min()
-                
-                # 计算环比增长率
-                monthly_data = monthly_data.sort_values(config.DATA_ANALYSIS['default_columns']['year_month'])
-                monthly_data['增长率'] = monthly_data[value_column].pct_change() * config.DATA_ANALYSIS['trend']['growth_rate']['multiplier']
-                
-                last_month_growth = None
-                if len(monthly_data) >= 2:
-                    last_month_growth = monthly_data['增长率'].iloc[-1]
-                
-                return {
-                    "总量": total,
-                    "平均量": avg,
-                    "最大量": max_val,
-                    "最小量": min_val,
-                    "最近环比增长率": last_month_growth,
-                    "月度数据": monthly_data.to_dict('records')
-                }
-        except Exception as e:
-            print(f"分析门诊量趋势出错: {str(e)}")
-            return {"error": str(e)}
-            
+    def analyze_outpatient_trends(df, time_column=None, value_column=None, groupby_column=None,
+                                  *, comparable=None, last_month=None):
+        """按观测月份汇总，仅相邻月份可计算环比。"""
+        if df.empty:
+            return {'error': '数据为空'}
+        time_column = time_column or config.DATA_ANALYSIS['default_columns']['date']
+        value_column = value_column or config.DATA_ANALYSIS['default_columns']['value']
+        df = df.copy()
+        df[time_column] = pd.to_datetime(df[time_column], errors='raise')
+        df['年月'] = df[time_column].dt.to_period('M').astype(str)
+        group_cols = ([groupby_column] if groupby_column else []) + ['年月']
+        monthly = df.groupby(group_cols, dropna=False)[value_column].sum(min_count=1).reset_index()
+
+        def describe(group):
+            group = group.sort_values('年月').copy()
+            group['增长率'] = None
+            if len(group) >= 2:
+                for i in range(1, len(group)):
+                    old, new = group.iloc[i - 1], group.iloc[i]
+                    if comparable and not comparable(old['年月'], new['年月']):
+                        continue
+                    if pd.Period(new['年月'], freq='M').ordinal - pd.Period(old['年月'], freq='M').ordinal == 1 and pd.notna(old[value_column]) and old[value_column] > 0 and pd.notna(new[value_column]):
+                        group.iloc[i, group.columns.get_loc('增长率')] = float((new[value_column] / old[value_column] - 1) * 100)
+            values = group[value_column]
+            latest = group['增长率'].iloc[-1] if not last_month or group['年月'].iloc[-1] == last_month else None
+            return {'总量': float(values.sum(min_count=1)) if values.notna().any() else None,
+                    '平均量': float(values.mean()) if values.notna().any() else None,
+                    '最大量': float(values.max()) if values.notna().any() else None,
+                    '最小量': float(values.min()) if values.notna().any() else None,
+                    '最近环比增长率': None if pd.isna(latest) else float(latest),
+                    '月度数据': group.astype(object).where(pd.notna(group), None).to_dict('records')}
+        if groupby_column:
+            overall = monthly.groupby('年月', dropna=False)[value_column].sum(min_count=1).reset_index()
+            return {**describe(overall), '分组分析': {str(name): describe(group) for name, group in monthly.groupby(groupby_column, dropna=False)},
+                    '原始数据': monthly.astype(object).where(pd.notna(monthly), None).to_dict('records')}
+        return describe(monthly)
+
     @staticmethod
     def analyze_completion_rate(df, actual_column=None, target_column=None, rate_column=None, groupby_column=None):
-        """
-        分析目标完成率
-        
-        参数:
-            df: DataFrame数据
-            actual_column: 实际量列名
-            target_column: 目标值列名
-            rate_column: 完成率列名
-            groupby_column: 分组列名
-            
-        返回:
-            分析结果字典
-        """
-        try:
-            if df.empty:
-                return {"error": "数据为空"}
-            
-            # 使用默认列名
-            if actual_column is None:
-                actual_column = config.DATA_ANALYSIS['default_columns']['actual']
-            if target_column is None:
-                target_column = config.DATA_ANALYSIS['default_columns']['target']
-            if rate_column is None:
-                rate_column = config.DATA_ANALYSIS['default_columns']['rate']
-            
-            # 计算完成率
-            df[rate_column] = (df[actual_column] / df[target_column] * 100).round(config.DATA_ANALYSIS['trend']['growth_rate']['round_digits'])
-            
-            if groupby_column:
-                # 按分组计算统计指标
-                results = {}
-                for group in df[groupby_column].unique():
-                    group_data = df[df[groupby_column] == group]
-                    
-                    # 计算总量、均值、最大值、最小值
-                    total_actual = group_data[actual_column].sum()
-                    total_target = group_data[target_column].sum()
-                    avg_rate = group_data[rate_column].mean()
-                    max_rate = group_data[rate_column].max()
-                    min_rate = group_data[rate_column].min()
-                    
-                    results[group] = {
-                        "实际总量": total_actual,
-                        "目标总量": total_target,
-                        "平均完成率": avg_rate,
-                        "最高完成率": max_rate,
-                        "最低完成率": min_rate
-                    }
-                
-                return {
-                    "分组分析": results,
-                    "原始数据": df.to_dict('records')
-                }
-            else:
-                # 计算总体统计指标
-                total_actual = df[actual_column].sum()
-                total_target = df[target_column].sum()
-                avg_rate = df[rate_column].mean()
-                max_rate = df[rate_column].max()
-                min_rate = df[rate_column].min()
-                
-                return {
-                    "实际总量": total_actual,
-                    "目标总量": total_target,
-                    "平均完成率": avg_rate,
-                    "最高完成率": max_rate,
-                    "最低完成率": min_rate,
-                    "原始数据": df.to_dict('records')
-                }
-        except Exception as e:
-            print(f"分析目标完成率出错: {str(e)}")
-            return {"error": str(e)}
+        """总体完成率按合计实际量除以合计目标量计算。"""
+        if df.empty:
+            return {'error': '数据为空'}
+        actual_column = actual_column or config.DATA_ANALYSIS['default_columns']['actual']
+        target_column = target_column or config.DATA_ANALYSIS['default_columns']['target']
+        rate_column = rate_column or config.DATA_ANALYSIS['default_columns']['rate']
+        df = df.copy()
+        actual = pd.to_numeric(df[actual_column], errors='coerce')
+        target = pd.to_numeric(df[target_column], errors='coerce')
+        if actual.isna().any() or target.isna().any() or (target <= 0).any():
+            return {'error': '存在缺失、无效或非正的目标值，不能计算整体完成率'}
+        df[actual_column], df[target_column] = actual, target
+        df[rate_column] = (actual / target * 100).round(2)
+        def describe(group):
+            total_actual = float(group[actual_column].sum())
+            total_target = float(group[target_column].sum())
+            return {'实际总量': total_actual, '目标总量': total_target,
+                    '整体完成率': round(total_actual / total_target * 100, 2),
+                    '平均完成率': float(group[rate_column].mean()),
+                    '最高完成率': float(group[rate_column].max()),
+                    '最低完成率': float(group[rate_column].min())}
+        records = df.astype(object).where(pd.notna(df), None).to_dict('records')
+        if groupby_column:
+            return {**describe(df), '分组分析': {str(name): describe(group) for name, group in df.groupby(groupby_column, dropna=False)}, '原始数据': records}
+        return {**describe(df), '原始数据': records}
 
 
 class DataVisualizer:
@@ -567,55 +464,27 @@ class DataVisualizer:
 
     @staticmethod
     def create_outpatient_trend_chart(df, x='日期', y='数量', color=None, title="门诊量趋势分析"):
-        """
-        创建门诊量趋势图
-        
-        参数:
-            df: DataFrame数据
-            x: x轴字段（时间字段）
-            y: y轴字段（数量字段）
-            color: 颜色分组字段
-            title: 图表标题
-            
-        返回:
-            Plotly图表对象
-        """
-        try:
-            # 确保日期格式正确
-            if pd.api.types.is_datetime64_any_dtype(df[x]):
-                # 日期已经是datetime类型
-                pass
-            else:
-                # 尝试转换为日期类型
-                df[x] = pd.to_datetime(df[x])
-            
-            # 创建趋势图
-            fig = px.line(df, x=x, y=y, color=color, title=title,
-                          labels={x: "日期", y: "门诊量"})
-            
-            # 添加移动平均线（7天移动平均）
-            if color is None and len(df) >= 7:
-                df_copy = df.copy()
-                df_copy = df_copy.sort_values(by=x)
-                df_copy['移动平均'] = df_copy[y].rolling(window=7).mean()
-                
-                fig.add_scatter(x=df_copy[x], y=df_copy['移动平均'], 
-                                mode='lines', name='7日移动平均',
-                                line=dict(color='red', dash='dash'))
-            
-            # 更新布局
-            fig.update_layout(
-                template="plotly_white",
-                xaxis_title="日期",
-                yaxis_title="门诊量",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-            )
-            
-            return fig
-        except Exception as e:
-            print(f"创建门诊量趋势图出错: {str(e)}")
-            return None
-    
+        """按月绘制已入库人次。空月断开，单月也展示数据点。"""
+        dates = pd.to_datetime(df[x]).dt.to_period("M")
+        months = pd.period_range(dates.min(), dates.max(), freq="M")
+        groups = df.groupby(color, dropna=False) if color else [("门诊人次", df)]
+        fig = go.Figure()
+        for name, group in groups:
+            series = group.set_index(dates.loc[group.index])[y].reindex(months)
+            fig.add_scatter(x=months.astype(str).tolist(),
+                            y=[None if pd.isna(v) else int(v) for v in series],
+                            name=str(name) if pd.notna(name) else "未标明科室",
+                            mode="lines+markers", connectgaps=False,
+                            hovertemplate="%{x} · %{y}人次<extra>%{fullData.name}</extra>")
+        fig.update_layout(
+            title=title, template="plotly_white", showlegend=bool(color),
+            xaxis=dict(type="category", title="月份", automargin=True, nticks=6),
+            yaxis=dict(title="门诊人次", rangemode="tozero", automargin=True),
+            legend=dict(orientation="h", y=-0.35),
+            margin=dict(l=48, r=16, t=65, b=60), height=340
+        )
+        return fig
+
     @staticmethod
     def create_completion_rate_chart(df, x='科室', y='完成率', target_column='目标值', actual_column='实际量', title="目标完成率分析"):
         """
@@ -638,11 +507,9 @@ class DataVisualizer:
                 df[y] = df[actual_column] / df[target_column] * 100
             
             # 创建条形图
-            fig = px.bar(df, x=x, y=y, title=title,
-                        labels={x: x, y: "完成率(%)"},
-                        color=y,
-                        color_continuous_scale=["red", "yellow", "green"],
-                        range_color=[0, 150])
+            fig = go.Figure(go.Bar(x=df[x].tolist(), y=df[y].round(2).tolist(),
+                                   texttemplate='%{y:.2f}%', textposition='auto',
+                                   hovertemplate='%{x} · %{y:.2f}%<extra></extra>'))
             
             # 添加目标线
             fig.add_shape(
@@ -656,7 +523,7 @@ class DataVisualizer:
             
             # 添加标注
             fig.add_annotation(
-                x=len(df) / 2,
+                x=0.5, xref="paper",
                 y=100,
                 text="目标值 (100%)",
                 showarrow=False,
@@ -666,9 +533,11 @@ class DataVisualizer:
             # 更新布局
             fig.update_layout(
                 template="plotly_white",
+                title=title,
                 xaxis_title=x,
                 yaxis_title="完成率(%)",
-                coloraxis_showscale=True
+                xaxis_automargin=True, yaxis_automargin=True,
+                margin=dict(l=48, r=16, t=76, b=60), height=350
             )
             
             return fig
@@ -705,13 +574,15 @@ class DataVisualizer:
                         color_continuous_scale="Viridis")
             
             # 添加数据标签
-            fig.update_traces(texttemplate='%{y:.0f}', textposition='outside')
+            fig.update_traces(texttemplate='%{y:.0f}', textposition='auto')
             
             # 更新布局
             fig.update_layout(
                 template="plotly_white",
                 xaxis_title="科室",
-                yaxis_title="门诊量"
+                yaxis_title="门诊人次", coloraxis_showscale=False,
+                xaxis_automargin=True, yaxis_automargin=True,
+                margin=dict(l=48, r=16, t=65, b=60), height=340
             )
             
             return fig
@@ -739,7 +610,7 @@ def generate_plotly_chart_for_sql(query, params=None, chart_type='line',
     """
     try:
         # 执行查询
-        df = execute_query_to_dataframe(query, params)
+        df = pd.DataFrame(read_query(query, params or ()))
         
         if df.empty:
             return None
@@ -926,4 +797,4 @@ def generate_minimal_report(df, title="数据概览"):
             return f"<p>生成简化报告时出错: {str(e)}</p>"
     else:
         # 使用替代方案
-        return generate_basic_profile(df) 
+        return generate_basic_profile(df)

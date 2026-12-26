@@ -36,22 +36,15 @@ def index():
 @login_required
 def alerts():
     """预警通知页面"""
-    return render_template('dashboard/alerts.html', alerts=[
-        {
-            'id': 1,
-            'title': '内科就诊量异常',
-            'description': '内科昨日就诊量较上周同期下降30%，请关注原因',
-            'severity': 'high',
-            'date': '2025-03-23'
-        },
-        {
-            'id': 2,
-            'title': '目标完成提醒',
-            'description': '外科本月就诊量已完成月度目标的90%',
-            'severity': 'medium',
-            'date': '2025-03-22'
-        }
-    ])
+    from app.services.safe_query import snapshot
+    try:
+        with snapshot(current_app.config['DATABASE_PATH']) as conn:
+            alerts = [dict(r) for r in conn.execute("""
+                SELECT id, alert_type AS title, description, alert_time AS date,
+                       'medium' AS severity FROM alerts ORDER BY alert_time DESC LIMIT 100""")]
+    except sqlite3.Error:
+        alerts = []
+    return render_template('dashboard/alerts.html', alerts=alerts)
 
 @dashboard_bp.route('/workload')
 @login_required
@@ -68,7 +61,7 @@ def about():
 def get_dates():
     """获取所有日期"""
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         
         # 查询门诊量表中的所有日期
@@ -87,7 +80,7 @@ def get_dates():
 def get_department_stats():
     """获取科室统计数据"""
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         
@@ -115,7 +108,7 @@ def get_department_stats():
 def get_specialty_stats():
     """获取专科统计数据"""
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         
@@ -143,7 +136,7 @@ def get_specialty_stats():
 def get_date_stats():
     """获取日期统计数据"""
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         
@@ -169,7 +162,7 @@ def get_date_stats():
 @main_bp.route('/api/data', methods=['GET'])
 def get_data():
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM 门诊量")
         data = cursor.fetchall()
@@ -182,7 +175,7 @@ def get_data():
 @main_bp.route('/api/analysis', methods=['GET'])
 def get_analysis():
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM 门诊量")
         data = cursor.fetchall()
@@ -195,7 +188,7 @@ def get_analysis():
 @main_bp.route('/api/charts', methods=['GET'])
 def get_charts():
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM 门诊量")
         data = cursor.fetchall()
@@ -208,7 +201,7 @@ def get_charts():
 @main_bp.route('/api/reports', methods=['GET'])
 def get_reports():
     try:
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(current_app.config['DATABASE_PATH'])
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM 门诊量")
         data = cursor.fetchall()
@@ -229,42 +222,6 @@ def test_chat():
     return render_template('test_chat.html')
 
 @main_bp.route('/test_chat/query', methods=['POST'])
-@csrf.exempt
 def test_chat_query():
-    """处理测试聊天页面的查询请求"""
-    from app.services.query_service import process_user_query, analyze_query_intent, create_response
-    
-    try:
-        # 获取请求数据
-        request_data = request.get_json()
-        if not request_data:
-            return jsonify({
-                'success': False,
-                'message': '请求数据为空'
-            }), 400
-        
-        # 提取消息和知识库设置
-        user_message = request_data.get('message', '')
-        knowledge_settings = request_data.get('knowledge_settings', {})
-        
-        # 首先进行查询意图分析
-        intent_analysis = analyze_query_intent(user_message)
-        
-        # 然后处理查询
-        result = process_user_query(user_message, knowledge_settings)
-        
-        # 添加意图分析结果到响应中
-        if isinstance(result, dict):
-            result['intent_analysis'] = intent_analysis
-        
-        return jsonify(result)
-        
-    except Exception as e:
-        print(f"测试聊天查询处理出错: {str(e)}")
-        traceback.print_exc()
-        
-        return jsonify({
-            'success': False,
-            'message': f'查询处理出错: {str(e)}',
-            'error': str(e)
-        }), 500 
+    from app.routes.ai_chat_routes import process_query
+    return process_query()

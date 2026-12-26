@@ -658,8 +658,8 @@ def date_range_to_dates(date_range):
     返回:
         包含开始日期和结束日期的元组 (start_date, end_date)，格式为'YYYY-MM-DD'
     """
-    # 对于演示系统，使用2025年3月28日作为"今天"
-    today = datetime.datetime(2025, 3, 28).date()
+    # 保留既有滚动时间窗，日期基于当前运行环境的本地日期。
+    today = datetime.date.today()
     
     if date_range == 'today':
         start_date = today.strftime('%Y-%m-%d')
@@ -787,4 +787,4 @@ def aggregate_by_period(df, date_col, value_col, period='day'):
         result['period'] = result['year'].apply(lambda x: f"{int(x)}年")
         result = result[['period', value_col]]
     
-    return result 
+    return result

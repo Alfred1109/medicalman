@@ -1,0 +1,56 @@
+{% extends 'base.html' %}
+{% block title %}{{ title }} - 医疗管理系统{% endblock %}
+{% block breadcrumb %}<li class="breadcrumb-item active">{{ title }}</li>{% endblock %}
+{% block page_title %}{{ title }}{% endblock %}
+{% block page_actions %}
+<a class="btn btn-outline-primary" href="{{ url_for(request.endpoint, start=start, end=end, department=department, export='html') }}">导出报告</a>
+<a class="btn btn-primary" href="{{ url_for('ai_chat.index') }}">智能问答</a>
+{% endblock %}
+{% block content %}
+<p>{{ note }}</p>
+<form class="row g-3 align-items-end mb-4" method="get">
+  <div class="col-md-3"><label class="form-label" for="start">开始日期</label>
+    <input class="form-control" id="start" name="start" type="date" value="{{ start }}" required></div>
+  <div class="col-md-3"><label class="form-label" for="end">结束日期</label>
+    <input class="form-control" id="end" name="end" type="date" value="{{ end }}" required></div>
+  <div class="col-md-3"><label class="form-label" for="topic-dept">科室</label>
+    <select class="form-select" id="topic-dept" name="department">
+      <option value="">全院</option>
+      {% for name in directory %}<option value="{{ name }}"{% if name == department %} selected{% endif %}>{{ name }}</option>{% endfor %}
+    </select></div>
+  <div class="col-md-3"><button type="submit" class="btn btn-primary">应用筛选</button>
+    <a class="btn btn-link" href="{{ url_for(request.endpoint) }}">重置</a></div>
+</form>
+<h2 class="h5 mb-3">{{ department or '全院' }} · {{ start }} 至 {{ end }}</h2>
+<div class="row g-3">
+{% for item in items %}
+  <section class="{{ 'col-lg-6' if items|length == 2 else 'col-lg-4' }}">
+    <div class="card h-100"><div class="card-body">
+      <h3 class="h6">{{ item.label }}</h3>
+      <p class="h4 mb-3">{{ item.text }}</p>
+      <p class="small text-secondary">{{ item.definition }}</p>
+      {% for warning in item.warnings %}<p class="small mb-1">{{ warning }}</p>{% endfor %}
+      {% if item.rows %}
+      <div class="table-responsive mt-3">
+        <table class="table table-sm align-middle small" aria-label="{{ item.label }}月度明细">
+          <thead><tr><th scope="col">月份</th><th scope="col">{{ item.unit }}</th><th scope="col">记录数</th></tr></thead>
+          <tbody>{% for row in item.rows %}
+          <tr><th scope="row" class="text-nowrap">{{ row.period }}</th>
+            <td>{{ row.value|round(2) if row.value is not none else '—' }}
+              {% if item.maximum > 0 and row.value is not none %}
+              <div class="progress mt-1" style="height:5px" aria-hidden="true">
+                <div class="progress-bar" style="width:{{ 100 * (row.value / item.maximum) }}%"></div>
+              </div>
+              {% endif %}
+            </td>
+            <td>{{ row.records }}</td></tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div></div>
+  </section>
+{% endfor %}
+</div>
+{% if topic == 'doctor' %}<a class="btn btn-link px-0 mt-3" href="{{ url_for('analytics.outpatient_analysis') }}">查看门诊目标与科室对比</a>{% endif %}
+{% endblock %}

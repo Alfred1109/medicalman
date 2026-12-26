@@ -254,24 +254,15 @@ body {
 }
 
 /* 响应式侧边栏 */
-@media (max-width: 992px) {
+@media (max-width: 991.98px) {
     .sidebar {
-        position: fixed;
-        top: 56px;
-        left: -250px;
+        /* 位置和开关由 common.css 的 .sidebar.show 统一处理。 */
         width: 250px;
-        height: calc(100vh - 56px);
-        z-index: 1000;
-        transition: left 0.3s ease;
-        overflow-y: auto;
+        transition: transform 0.3s ease;
         box-shadow: 2px 0 5px var(--text-light);
-    }
-    
-    .sidebar.show-mobile {
-        left: 0;
     }
     
     .content-area {
         width: 100%;
     }
-} 
+}

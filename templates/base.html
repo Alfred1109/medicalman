@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
+{% set ui_assets = url_for('static', filename='analysis-vendor') if config.LOCAL_ANALYSIS_ASSETS else 'https://cdn.jsdelivr.net/npm' %}
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -16,8 +17,8 @@
     <link rel="icon" href="{{ url_for('static', filename='img/favicon.ico') }}" type="image/x-icon">
     
     <!-- 核心CSS -->
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.4.0/css/all.min.css" rel="stylesheet">
+    <link href="{{ ui_assets }}/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="{{ ui_assets }}/@fortawesome/fontawesome-free@6.4.0/css/all.min.css" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/common.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/components.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/themes.css') }}">
@@ -26,8 +27,8 @@
     {% block styles %}{% endblock %}
     
     <!-- 预加载核心JS -->
-    <link rel="preload" href="https://cdn.jsdelivr.net/npm/jquery@3.6.0/dist/jquery.min.js" as="script">
-    <link rel="preload" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js" as="script">
+    <link rel="preload" href="{{ ui_assets }}/jquery@3.6.0/dist/jquery.min.js" as="script">
+    <link rel="preload" href="{{ ui_assets }}/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js" as="script">
 </head>
 <body class="theme-default">
     <!-- 页面加载动画 -->
@@ -42,11 +43,11 @@
         <!-- 品牌标志 -->
         <a class="navbar-brand" href="{{ url_for('dashboard.index') }}">
             <i class="fas fa-hospital"></i>
-            <span>医疗管理系统</span>
+            <span>医疗管理系统{% if config.DEMO_MODE %} · 演示数据{% endif %}</span>
         </a>
         
         <!-- 移动端菜单按钮 -->
-        <button class="navbar-toggler" type="button" data-bs-toggle="offcanvas" data-bs-target="#sidebarMenu">
+        <button class="navbar-toggler d-lg-none" type="button" aria-label="切换导航" aria-controls="sidebarMenu" aria-expanded="false">
             <span class="navbar-toggler-icon"></span>
         </button>
         
@@ -54,28 +55,14 @@
         <div class="d-none d-lg-flex align-items-center ms-auto">
             <!-- 搜索框 -->
             <form class="d-flex me-2" action="{{ url_for('dashboard.index') }}" method="get">
-                <input class="form-control me-2" type="search" placeholder="搜索..." name="q">
-                <button class="btn btn-outline-light" type="submit"><i class="fas fa-search"></i></button>
+                <input class="form-control me-2" type="search" placeholder="搜索..." aria-label="搜索" name="q">
+                <button class="btn btn-outline-light" type="submit" aria-label="搜索"><i class="fas fa-search"></i></button>
             </form>
             
-            <!-- 通知 -->
-            <div class="nav-item dropdown me-2">
-                <a class="nav-link position-relative" href="#" role="button" data-bs-toggle="dropdown">
-                    <i class="fas fa-bell"></i>
-                    <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger">
-                        3
-                    </span>
-                </a>
-                <ul class="dropdown-menu dropdown-menu-end notification-dropdown">
-                    <li><h6 class="dropdown-header">通知</h6></li>
-                    <li><a class="dropdown-item" href="#">系统维护通知</a></li>
-                    <li><a class="dropdown-item" href="#">新版本发布</a></li>
-                    <li><a class="dropdown-item" href="#">数据更新完成</a></li>
-                    <li><hr class="dropdown-divider"></li>
-                    <li><a class="dropdown-item text-center" href="{{ url_for('dashboard.alerts') }}">查看全部</a></li>
-                </ul>
-            </div>
-            
+            <a class="nav-link me-2" href="{{ url_for('dashboard.alerts') }}" aria-label="通知中心">
+                <i class="fas fa-bell" aria-hidden="true"></i>
+            </a>
+
             <!-- 主题切换 -->
             <div class="nav-item dropdown me-2">
                 <a class="nav-link" href="#" role="button" data-bs-toggle="dropdown">
@@ -113,13 +100,13 @@
     <!-- 主要内容区 -->
     <main>
         <!-- 侧边栏 -->
-        <div class="sidebar" id="sidebarMenu">
+        <div class="sidebar" id="sidebarMenu" role="navigation" aria-label="主导航">
             <div class="d-flex flex-column h-100">
                 <!-- 移动端菜单头部 -->
                 <div class="d-lg-none p-3 border-bottom">
                     <div class="d-flex justify-content-between align-items-center">
                         <h5 class="mb-0">菜单</h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="offcanvas" data-bs-target="#sidebarMenu"></button>
+                        <button type="button" class="btn-close" aria-label="关闭导航"></button>
                     </div>
                 </div>
                 
@@ -136,13 +123,16 @@
                         <i class="fas fa-bell me-2"></i>通知中心
                     </a>
                     <a href="{{ url_for('ai_chat.index') }}" class="list-group-item list-group-item-action ps-4 {% if request.endpoint and request.endpoint.startswith('ai_chat.') %}active{% endif %}">
-                        <i class="fas fa-robot me-2"></i>AI聊天
+                        <i class="fas fa-robot me-2"></i>智能问答
                     </a>
                     
                     <!-- 数据分析菜单组 -->
                     <div class="list-group-item list-group-item-action sidebar-heading">
                         <i class="fas fa-chart-line me-2"></i>数据分析
                     </div>
+                    <a href="{{ url_for('analytics.outpatient_analysis') }}" class="list-group-item list-group-item-action ps-4 {% if request.endpoint == 'analytics.outpatient_analysis' %}active{% endif %}">
+                        <i class="fas fa-stethoscope me-2"></i>门诊分析
+                    </a>
                     <a href="{{ url_for('analytics.department_analysis') }}" class="list-group-item list-group-item-action ps-4 {% if request.endpoint and request.endpoint.startswith('analytics.') and 'department' in request.endpoint %}active{% endif %}">
                         <i class="fas fa-hospital me-2"></i>科室分析
                     </a>
@@ -200,7 +190,7 @@
             </nav>
             
             <!-- 页面标题 -->
-            <div class="d-flex justify-content-between align-items-center mb-4">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
                 <h1 class="h2">{% block page_title %}{% endblock %}</h1>
                 <div class="page-actions">
                     {% block page_actions %}{% endblock %}
@@ -222,9 +212,9 @@
     </footer>
 
     <!-- 核心JS -->
-    <script src="https://cdn.jsdelivr.net/npm/jquery@3.6.0/dist/jquery.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.2/dist/echarts.min.js"></script>
+    <script src="{{ ui_assets }}/jquery@3.6.0/dist/jquery.min.js"></script>
+    <script src="{{ ui_assets }}/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="{{ ui_assets }}/echarts@5.4.2/dist/echarts.min.js"></script>
 
     <!-- 核心工具函数 -->
     <script src="{{ url_for('static', filename='js/utils.js') }}"></script>
@@ -236,4 +226,4 @@
     <!-- 页面特定脚本 -->
     {% block scripts %}{% endblock %}
 </body>
-</html> 
+</html>

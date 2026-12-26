@@ -1,259 +1,70 @@
 {% extends 'base.html' %}
 
 {% block title %}智能问答 - 医疗管理系统{% endblock %}
-
-{% block head %}
-{{ super() }}
-<!-- CSRF令牌 -->
-<meta name="csrf-token" content="{{ csrf_token() if csrf_token else '' }}">
-{% endblock %}
-
-{% block breadcrumb %}
-<li class="breadcrumb-item active">智能问答</li>
-{% endblock %}
-
-{% block page_title %}智能问答助手{% endblock %}
+{% block breadcrumb %}<li class="breadcrumb-item active">智能问答</li>{% endblock %}
+{% block page_title %}智能问答{% endblock %}
 
 {% block page_actions %}
-<div class="d-flex gap-2">
-    <button class="btn btn-sm btn-outline-primary" id="clear-button">
-        <i class="fas fa-trash me-1"></i> 清空对话
-    </button>
-    <button class="btn btn-sm btn-outline-primary" id="historyButton">
-        <i class="fas fa-history me-1"></i> 历史记录
-    </button>
-    <button class="btn btn-sm btn-outline-primary" id="toggleKnowledgePanel">
-        <i class="fas fa-database me-1"></i> 知识库
-    </button>
-    <button class="btn btn-sm btn-outline-primary" id="exportReport">
-        <i class="fas fa-file-export me-1"></i> 导出报告
-    </button>
+<div class="analysis-page-actions">
+  <button type="button" class="analysis-button" id="new-chat">新建对话</button>
+  <button type="button" class="analysis-button" id="history-button">历史记录</button>
+  <button type="button" class="analysis-button" id="export-button" disabled>导出报告</button>
+  <button type="button" class="analysis-button" id="print-report-button" disabled>打印报告</button>
 </div>
 {% endblock %}
 
-{% block styles %}
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/ai-chat.css') }}">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.7.0/styles/github.min.css">
-{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static', filename='css/ai-chat.css') }}">{% endblock %}
 
 {% block content %}
-    <div class="chat-container">
-        <div class="chat-body" id="chat-messages">
-            <!-- 聊天消息将通过JavaScript动态添加 -->
-        </div>
-        
-        <div class="chat-footer">
-            <textarea class="chat-input" placeholder="请输入您的问题..." rows="2" id="chat-input"></textarea>
-            <button class="chat-send" id="send-button">
-                <i class="fas fa-paper-plane"></i>
-            </button>
-        </div>
+<section class="analysis-chat" aria-label="医疗运营智能分析">
+  <div class="analysis-topline">
+    <div>
+      <h2>医疗运营分析</h2>
+      <p>用自然语言查询指标、比较变化，并查看计算依据。</p>
     </div>
-    
-    <!-- 知识库面板 -->
-    <div class="knowledge-panel" id="knowledgePanel">
-        <div class="knowledge-header">
-            <h3 class="knowledge-title">知识库设置</h3>
-            <button class="knowledge-toggle">
-                <i class="fas fa-times"></i>
-            </button>
-        </div>
-        
-        <div class="knowledge-section">
-            <h4 class="knowledge-section-title">数据源</h4>
-            <div class="knowledge-item">
-                <input type="radio" id="autoSource" name="data-source" value="auto" checked class="knowledge-checkbox">
-                <label for="autoSource" class="knowledge-label">自动选择</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="radio" id="databaseSource" name="data-source" value="database" class="knowledge-checkbox">
-                <label for="databaseSource" class="knowledge-label">系统数据库</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="radio" id="uploadSource" name="data-source" value="upload" class="knowledge-checkbox">
-                <label for="uploadSource" class="knowledge-label">上传的文件</label>
-            </div>
-        </div>
+    <span class="analysis-badge">数据辅助决策</span>
+  </div>
 
-        <div class="knowledge-section">
-            <h4 class="knowledge-section-title">数据表</h4>
-            <div class="knowledge-item">
-                <input type="checkbox" id="outpatient" checked class="knowledge-checkbox">
-                <label for="outpatient" class="knowledge-label">门诊数据</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="checkbox" id="target" checked class="knowledge-checkbox">
-                <label for="target" class="knowledge-label">绩效目标</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="checkbox" id="drg" checked class="knowledge-checkbox">
-                <label for="drg" class="knowledge-label">DRG分组</label>
-            </div>
-        </div>
-        
-        <div class="knowledge-section">
-            <h4 class="knowledge-section-title">分析维度</h4>
-            <div class="knowledge-item">
-                <input type="checkbox" id="department" checked class="knowledge-checkbox">
-                <label for="department" class="knowledge-label">科室维度</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="checkbox" id="specialty" checked class="knowledge-checkbox">
-                <label for="specialty" class="knowledge-label">专科维度</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="checkbox" id="target_completion" checked class="knowledge-checkbox">
-                <label for="target_completion" class="knowledge-label">目标完成度</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="checkbox" id="trend" checked class="knowledge-checkbox">
-                <label for="trend" class="knowledge-label">趋势分析</label>
-            </div>
-        </div>
-        
-        <div class="knowledge-section">
-            <h4 class="knowledge-section-title">时间范围</h4>
-            <div class="knowledge-item">
-                <input type="radio" id="allTime" name="time-range" checked class="knowledge-checkbox">
-                <label for="allTime" class="knowledge-label">全部时间</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="radio" id="lastMonth" name="time-range" class="knowledge-checkbox">
-                <label for="lastMonth" class="knowledge-label">最近30天</label>
-            </div>
-            <div class="knowledge-item">
-                <input type="radio" id="lastWeek" name="time-range" class="knowledge-checkbox">
-                <label for="lastWeek" class="knowledge-label">最近7天</label>
-            </div>
-        </div>
-        
-        <!-- 文档上传区域 -->
-        <div class="knowledge-section">
-            <h4 class="knowledge-section-title">文档上传</h4>
-            <div class="upload-section" id="uploadArea">
-                <div class="upload-icon">
-                    <i class="fas fa-file-upload"></i>
-                </div>
-                <div class="upload-text">
-                    拖放文件至此处，或点击上传
-                </div>
-                <input type="file" id="fileInput" style="display: none" multiple>
-            </div>
-            <div class="uploaded-files" id="uploadedFiles">
-                <!-- 已上传文件将显示在这里 -->
-            </div>
-        </div>
-        
-        <button id="applyKnowledge" class="knowledge-apply">
-            <i class="fas fa-check me-1"></i> 应用设置
-        </button>
+  <div id="chat-messages" class="analysis-messages" role="log" aria-label="对话内容" aria-live="polite" aria-relevant="additions text">
+    <div id="chat-welcome" class="analysis-welcome">
+      <h3>从一个问题开始</h3>
+      <p>描述指标、时间和科室，有助于得到更明确的结果。</p>
+      <div class="analysis-suggestions" aria-label="示例问题">
+        <button type="button" data-suggestion="分析最近三个月各科室的门诊量趋势">分析近三个月门诊量</button>
+        <button type="button" data-suggestion="对比今年和去年每月收入">比较今年与去年收入</button>
+      </div>
     </div>
+  </div>
 
-    <!-- 历史记录模态框 -->
-    <div class="modal fade" id="historyModal" tabindex="-1" aria-labelledby="historyModalLabel" aria-hidden="true">
-        <div class="modal-dialog modal-lg">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h5 class="modal-title" id="historyModalLabel">对话历史记录</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-                </div>
-                <div class="modal-body">
-                    <div class="list-group" id="historyList">
-                        <div class="list-group-item list-group-item-action">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <strong>门诊量变化趋势分析</strong>
-                                <small class="text-muted">今天 09:30</small>
-                            </div>
-                            <p class="mb-1 text-truncate">请分析一下最近一周的门诊量变化趋势</p>
-                        </div>
-                        <div class="list-group-item list-group-item-action">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <strong>科室绩效对比</strong>
-                                <small class="text-muted">昨天 15:45</small>
-                            </div>
-                            <p class="mb-1 text-truncate">各个科室的绩效对比如何？哪个科室表现最好？</p>
-                        </div>
-                        <div class="list-group-item list-group-item-action">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <strong>住院收入分析</strong>
-                                <small class="text-muted">昨天 10:20</small>
-                            </div>
-                            <p class="mb-1 text-truncate">住院部收入是否达到了目标？主要来源于哪些科室？</p>
-                        </div>
-                        <div class="list-group-item list-group-item-action">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <strong>门诊预约率</strong>
-                                <small class="text-muted">前天 16:12</small>
-                            </div>
-                            <p class="mb-1 text-truncate">请分析本月门诊的预约率情况并与上月对比</p>
-                        </div>
-                        <div class="list-group-item list-group-item-action">
-                            <div class="d-flex justify-content-between align-items-center">
-                                <strong>药品库存分析</strong>
-                                <small class="text-muted">3天前 11:05</small>
-                            </div>
-                            <p class="mb-1 text-truncate">哪些药品库存较低需要补充？哪些药品使用频率较高？</p>
-                        </div>
-                    </div>
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
-                    <button type="button" class="btn btn-danger" id="clearHistoryBtn">清空历史记录</button>
-                </div>
-            </div>
+  <div class="analysis-compose">
+    <form id="chat-form">
+      <label class="analysis-input-label" for="chat-input">输入分析问题</label>
+      <textarea id="chat-input" rows="3" maxlength="8000" placeholder="例如，分析内科和外科近三个月的门诊量变化" required></textarea>
+      <div class="analysis-compose-actions">
+        <div class="analysis-context-actions">
+          <label class="analysis-button file-picker" for="file-input">添加文件</label>
+          <input id="file-input" type="file" accept=".pdf,.docx,.txt,.xlsx,.csv" multiple class="analysis-file-input">
+          <label class="analysis-knowledge"><input type="checkbox" id="knowledge-enabled"> 检索院内知识</label>
         </div>
-    </div>
+        <div class="analysis-submit-actions">
+          <span class="analysis-shortcut">Enter 发送 · Shift + Enter 换行</span>
+          <button type="submit" class="analysis-button analysis-primary" id="send-button">发送问题</button>
+          <button type="button" class="analysis-button" id="cancel-button" hidden>停止分析</button>
+        </div>
+      </div>
+      <ul id="uploaded-files" class="analysis-file-list" aria-label="已添加文件"></ul>
+      <p id="form-status" class="analysis-form-status" role="status" aria-live="polite"></p>
+    </form>
+  </div>
+</section>
+
+<dialog id="history-dialog" class="analysis-dialog" aria-labelledby="history-title">
+  <div class="analysis-dialog-heading">
+    <div><h2 id="history-title">历史记录</h2><p>继续查看和追问之前的分析。</p></div>
+    <button type="button" class="analysis-button" id="history-close" aria-label="关闭历史记录">关闭</button>
+  </div>
+  <div id="history-list" class="analysis-history-list" aria-live="polite">正在加载历史记录…</div>
+</dialog>
 {% endblock %}
 
-{% block scripts %}
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/highlight.js@11.7.0/highlight.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
-<script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
-<script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
-
-<!-- 检查库加载状态 -->
-<script>
-console.log('=== AI聊天页面库加载状态检查 ===');
-console.log('jQuery:', typeof $ !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-console.log('Marked:', typeof marked !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-console.log('Highlight.js:', typeof hljs !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-console.log('Vega:', typeof vega !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-console.log('Vega-Lite:', typeof vegaLite !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-console.log('Vega-Embed:', typeof vegaEmbed !== 'undefined' ? '✓ 已加载' : '✗ 未加载');
-
-// 如果重要库未加载，尝试等待
-const criticalLibs = [
-    { name: 'Marked', check: () => typeof marked !== 'undefined' },
-    { name: 'Vega', check: () => typeof vega !== 'undefined' },
-    { name: 'Vega-Lite', check: () => typeof vegaLite !== 'undefined' },
-    { name: 'Vega-Embed', check: () => typeof vegaEmbed !== 'undefined' }
-];
-
-criticalLibs.forEach(lib => {
-    if (!lib.check()) {
-        console.warn(`${lib.name}库未立即可用，等待加载...`);
-        let attempts = 0;
-        const checkLib = setInterval(() => {
-            attempts++;
-            if (lib.check()) {
-                console.log(`${lib.name}库加载完成！`);
-                clearInterval(checkLib);
-            } else if (attempts > 20) { // 等待2秒
-                console.error(`${lib.name}库加载超时`);
-                clearInterval(checkLib);
-            }
-        }, 100);
-    }
-});
-</script>
-
-<!-- 引入JS文件（按依赖顺序） -->
-<!-- utils.js已在base.html中引入，这里无需重复引入 -->
-<script src="{{ url_for('static', filename='js/vega-chart-utils.js') }}"></script>
-<script src="{{ url_for('static', filename='js/ai-chat-utils.js') }}"></script>
-<script src="{{ url_for('static', filename='js/ai-chat-upload.js') }}"></script>
-<script src="{{ url_for('static', filename='js/ai-chat-api.js') }}"></script>
-<script src="{{ url_for('static', filename='js/ai-chat.js') }}"></script>
-{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/ai-chat-workspace.js') }}" defer></script>{% endblock %}

@@ -218,11 +218,13 @@
 {% endblock %}
 
 {% block content %}
+<p class="text-muted">工作量指标来自科室工作量汇总表 department_workload，与就诊明细口径可能不同；请按实际填报口径核对。平均住院日需要患者权重，暂不计算。</p>
+<div id="department-status" role="status" aria-live="polite" class="mb-3">正在加载数据…</div>
 <div class="filter-panel">
     <div class="filter-row">
         <div class="filter-item">
             <span class="filter-label">时间范围</span>
-            <select class="form-select">
+            <select class="form-select" id="date-filter">
                 <option selected>近30天</option>
                 <option>近90天</option>
                 <option>今年</option>
@@ -231,21 +233,20 @@
             </select>
         </div>
         
+        <div class="filter-item" id="custom-dates" hidden>
+            <label class="filter-label" for="start-date">开始日期</label><input class="form-control" type="date" id="start-date">
+            <label class="filter-label" for="end-date">结束日期</label><input class="form-control" type="date" id="end-date">
+        </div>
         <div class="filter-item">
             <span class="filter-label">科室</span>
-            <select class="form-select">
+            <select class="form-select" id="department-filter">
                 <option selected>所有科室</option>
-                <option>内科</option>
-                <option>外科</option>
-                <option>妇产科</option>
-                <option>儿科</option>
-                <option>眼科</option>
                         </select>
                     </div>
                     
         <div class="filter-item">
             <span class="filter-label">指标</span>
-            <select class="form-select">
+            <select class="form-select" id="metric-filter">
                 <option selected>门诊量</option>
                 <option>住院量</option>
                 <option>手术量</option>
@@ -256,8 +257,8 @@
                 </div>
                 
                 <div class="filter-actions">
-        <button class="btn btn-outline-primary">重置</button>
-                    <button class="btn btn-primary">应用筛选</button>
+        <button class="btn btn-outline-primary" id="reset-filter">重置</button>
+                    <button class="btn btn-primary" id="apply-filter">应用筛选</button>
                 </div>
             </div>
             
@@ -273,34 +274,22 @@
             <div class="kpi-cards">
                 <div class="kpi-card">
                     <div class="kpi-title">门诊总量</div>
-                    <div class="kpi-value">12,458</div>
-                    <div class="kpi-change positive">
-                        <i class="fas fa-arrow-up"></i> 8.2% 同比增长
-                    </div>
+                    <div class="kpi-value">暂无数据</div>
                 </div>
                 
                 <div class="kpi-card">
                     <div class="kpi-title">住院总量</div>
-                    <div class="kpi-value">2,845</div>
-                    <div class="kpi-change positive">
-                        <i class="fas fa-arrow-up"></i> 5.7% 同比增长
-                    </div>
+                    <div class="kpi-value">暂无数据</div>
                 </div>
                 
                 <div class="kpi-card">
                     <div class="kpi-title">手术总量</div>
-                    <div class="kpi-value">1,356</div>
-                    <div class="kpi-change positive">
-                        <i class="fas fa-arrow-up"></i> 3.2% 同比增长
-                    </div>
+                    <div class="kpi-value">暂无数据</div>
                 </div>
                 
                 <div class="kpi-card">
                     <div class="kpi-title">平均住院日</div>
-        <div class="kpi-value">5.8</div>
-                    <div class="kpi-change negative">
-            <i class="fas fa-arrow-down"></i> 0.5天 同比下降
-                    </div>
+        <div class="kpi-value">暂无数据</div>
                 </div>
             </div>
             
@@ -361,593 +350,132 @@
 {% endblock %}
     
 {% block scripts %}
-<script src="https://cdn.jsdelivr.net/npm/echarts@5.4.2/dist/echarts.min.js"></script>
-    <script>
-document.addEventListener('DOMContentLoaded', function() {
-    // 确保DOM元素存在后再初始化图表
-    const outpatientContainer = document.querySelector('.analysis-grid .analysis-chart:nth-child(1) .chart-container');
-    const inpatientContainer = document.querySelector('.analysis-grid .analysis-chart:nth-child(2) .chart-container');
-    const trendContainer = document.getElementById('trendChartContainer');
-    
-    // 检查容器是否存在
-    if (!outpatientContainer) {
-        console.error('门诊量图表容器未找到');
-        return;
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const status = document.getElementById('department-status');
+    const dateFilter = document.getElementById('date-filter');
+    const departmentFilter = document.getElementById('department-filter');
+    const metricFilter = document.getElementById('metric-filter');
+    const kpis = [...document.querySelectorAll('.kpi-card .kpi-value')];
+    const containers = [...document.querySelectorAll('.analysis-grid .chart-container'), document.getElementById('trendChartContainer')];
+    const charts = containers.map(container => window.echarts ? echarts.init(container) : null);
+    let sequence = 0;
+    const metricKeys = {'门诊量': 'outpatient_count', '住院量': 'inpatient_count', '手术量': 'surgery_count'};
+    const numeric = value => typeof value === 'number' && Number.isFinite(value);
+    const total = (rows, key) => rows.length && rows.every(row => numeric(row[key]))
+        ? (() => { const value = rows.reduce((sum, row) => sum + row[key], 0); return Number.isFinite(value) ? value : null; })() : null;
+    const format = day => `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+    const message = text => { status.textContent = text; };
+    function emptyChart(index, text) {
+        if (charts[index]) charts[index].setOption({title: {text, left: 'center', top: 'center', textStyle: {fontSize: 14, color: '#666', fontWeight: 'normal'}}, series: []}, true);
+        else containers[index].textContent = text;
     }
-    
-    if (!inpatientContainer) {
-        console.error('住院量图表容器未找到');
-        return;
-    }
-    
-    if (!trendContainer) {
-        console.error('趋势图表容器未找到');
-        return;
-    }
-    
-    console.log('容器已检查，开始初始化图表');
-    console.log('趋势图表容器:', trendContainer);
-    
-    // 初始化图表对象
-    let departmentOutpatientChart, departmentInpatientChart, departmentTrendChart;
-    
-    try {
-        departmentOutpatientChart = echarts.init(outpatientContainer);
-        departmentInpatientChart = echarts.init(inpatientContainer);
-        departmentTrendChart = echarts.init(trendContainer);
-        console.log('图表初始化成功');
-    } catch (error) {
-        console.error('图表初始化失败:', error);
-        return;
-    }
-    
-    // 获取CSRF令牌
-    const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
-    
-    // 设置请求头
-    const headers = {
-        'Content-Type': 'application/json',
-        'X-CSRFToken': csrfToken
-    };
-    
-    // 获取当前日期和前一年的日期
-    const today = new Date();
-    const lastYear = new Date();
-    lastYear.setFullYear(today.getFullYear() - 1);
-    
-    const formatDate = (date) => {
-        const year = date.getFullYear();
-        const month = (date.getMonth() + 1).toString().padStart(2, '0');
-        const day = date.getDate().toString().padStart(2, '0');
-        return `${year}-${month}-${day}`;
-    };
-    
-    const startDate = formatDate(lastYear);
-    const endDate = formatDate(today);
-    
-    // 更新KPI卡片
-    updateKPICards(startDate, endDate);
-    
-    // 显示加载状态
-    showLoading([departmentOutpatientChart, departmentInpatientChart, departmentTrendChart]);
-    
-    // 窗口调整大小时重新渲染图表
-    window.addEventListener('resize', function() {
-        departmentOutpatientChart.resize();
-        departmentInpatientChart.resize();
-        departmentTrendChart.resize();
-    });
-    
-    // 获取科室列表
-    fetch('/analytics/api/department/list', {
-        method: 'GET',
-        headers: headers,
-        credentials: 'same-origin'
-    })
-    .then(response => response.json())
-    .then(result => {
-        if (result.success) {
-            const departments = result.data;
-            // 更新科室下拉选择框
-            updateDepartmentFilter(departments);
-            
-            // 获取科室工作量数据
-            return Utils.api.post('/analytics/api/department/workload', {
-                start_date: startDate,
-                end_date: endDate
-            }).then(result => {
-                if (result.success) {
-                    const workloadData = result.data;
-                    
-                    // 调试信息
-                    console.log('================== 科室工作量数据 ==================');
-                    console.log('原始数据条数:', workloadData.length);
-                    console.log('首条数据样例:', workloadData[0]);
-                    console.log('最后一条数据样例:', workloadData[workloadData.length - 1]);
-                    console.log('日期范围:', [...new Set(workloadData.map(item => item.date))].sort());
-                    console.log('科室列表:', [...new Set(workloadData.map(item => item.department))].sort());
-                    
-                    // 处理门诊量数据
-                    const outpatientData = processOutpatientData(workloadData);
-                    console.log('门诊图表数据:', outpatientData);
-                    updateOutpatientChart(departmentOutpatientChart, outpatientData);
-                    
-                    // 处理住院量数据
-                    const inpatientData = processInpatientData(workloadData);
-                    console.log('住院图表数据:', inpatientData);
-                    updateInpatientChart(departmentInpatientChart, inpatientData);
-                    
-                    // 处理趋势数据
-                    const trendData = processTrendData(workloadData);
-                    console.log('趋势图表数据:', trendData);
-                    updateTrendChart(departmentTrendChart, trendData);
-                    
-                    // 隐藏加载状态
-                    hideLoading([departmentOutpatientChart, departmentInpatientChart, departmentTrendChart]);
-                    return workloadData;
-                } else {
-                    throw new Error(result.message || '获取科室工作量数据失败');
-                }
-            });
-        } else {
-            throw new Error(result.message || '获取科室列表失败');
-        }
-    })
-    .catch(error => {
-        console.error('数据加载失败:', error);
-        showError([departmentOutpatientChart, departmentInpatientChart, departmentTrendChart], error.message);
-    });
-    
-    // 更新科室下拉选择框
-    function updateDepartmentFilter(departments) {
-        const departmentSelector = document.querySelector('.filter-item:nth-child(2) .form-select');
-        if (departmentSelector) {
-            // 保留第一个"所有科室"选项
-            const defaultOption = departmentSelector.options[0];
-            departmentSelector.innerHTML = '';
-            departmentSelector.appendChild(defaultOption);
-            
-            // 添加从API获取的科室选项
-            departments.forEach(dept => {
-                const option = document.createElement('option');
-                option.value = dept;
-                option.textContent = dept;
-                departmentSelector.appendChild(option);
-            });
-        }
-    }
-    
-    // 更新KPI卡片
-    function updateKPICards(startDate, endDate) {
-        // 显示加载状态
-        const kpiCards = document.querySelectorAll('.kpi-card .kpi-value');
-        kpiCards.forEach(card => {
-            card.innerHTML = '<span class="loading-dot">加载中</span>';
-        });
-        
-        // 获取科室工作量数据
-        Utils.api.post('/analytics/api/department/workload', {
-            start_date: startDate,
-            end_date: endDate
-        })
-        .then(result => {
-            if (result.success) {
-                const workloadData = result.data;
-                
-                // 计算总量
-                let totalOutpatient = 0;
-                let totalInpatient = 0;
-                let totalSurgery = 0;
-                
-                workloadData.forEach(item => {
-                    totalOutpatient += item.outpatient_count || 0;
-                    totalInpatient += item.inpatient_count || 0;
-                    totalSurgery += item.surgery_count || 0;
-                });
-                
-                // 更新KPI卡片显示
-                document.querySelector('.kpi-card:nth-child(1) .kpi-value').textContent = totalOutpatient.toLocaleString();
-                document.querySelector('.kpi-card:nth-child(2) .kpi-value').textContent = totalInpatient.toLocaleString();
-                document.querySelector('.kpi-card:nth-child(3) .kpi-value').textContent = totalSurgery.toLocaleString();
-                
-                // 获取效率数据以更新平均住院日
-                return Utils.api.post('/analytics/api/department/efficiency', {
-                    start_date: startDate,
-                    end_date: endDate
-                });
-            } else {
-                throw new Error(result.message || '获取工作量数据失败');
+    function dates() {
+        const today = new Date(), end = format(today);
+        let start = new Date(today);
+        switch (dateFilter.value) {
+            case '近30天': start.setDate(start.getDate() - 29); break;
+            case '近90天': start.setDate(start.getDate() - 89); break;
+            case '今年': start = new Date(today.getFullYear(), 0, 1); break;
+            case '去年': return {start_date: `${today.getFullYear() - 1}-01-01`, end_date: `${today.getFullYear() - 1}-12-31`};
+            case '自定义': {
+                const a = document.getElementById('start-date').value, b = document.getElementById('end-date').value;
+                if (!a || !b || a > b) throw new Error('请选择有效的开始和结束日期。');
+                return {start_date: a, end_date: b};
             }
-        })
-        .then(result => {
-            if (result.success) {
-                const efficiencyData = result.data;
-                
-                // 计算平均住院日
-                let totalAvgStayDays = 0;
-                let deptCount = 0;
-                
-                efficiencyData.forEach(item => {
-                    if (item.avg_stay_days) {
-                        totalAvgStayDays += item.avg_stay_days;
-                        deptCount++;
-                    }
-                });
-                
-                const overallAvgStayDays = deptCount > 0 ? (totalAvgStayDays / deptCount).toFixed(1) : "N/A";
-                
-                // 更新KPI卡片显示
-                document.querySelector('.kpi-card:nth-child(4) .kpi-value').textContent = overallAvgStayDays;
-            }
-        })
-        .catch(error => {
-            console.error('KPI数据加载失败:', error);
-            // 显示错误状态
-            kpiCards.forEach(card => {
-                card.textContent = '加载失败';
-            });
-        });
+        }
+        return {start_date: format(start), end_date: end};
     }
-    
-    // 响应式调整
-    window.addEventListener('resize', function() {
-        departmentOutpatientChart.resize();
-        departmentInpatientChart.resize();
-        departmentTrendChart.resize();
-    });
-    
-    // 处理门诊量数据
-    function processOutpatientData(workloadData) {
-        // 按科室聚合门诊量数据
-        const departmentMap = {};
-        
-        workloadData.forEach(item => {
-            if (!departmentMap[item.department]) {
-                departmentMap[item.department] = 0;
-            }
-            departmentMap[item.department] += item.outpatient_count;
+    function byDepartment(rows, key) {
+        const groups = new Map();
+        rows.forEach(row => {
+            const name = row.department || '未分类';
+            if (!groups.has(name)) groups.set(name, []);
+            groups.get(name).push(row);
         });
-        
-        // 转换为图表所需的格式
-        const result = [];
-        for (const [dept, count] of Object.entries(departmentMap)) {
-            result.push({ name: dept, value: count });
-        }
-        
-        // 按数量排序并获取前6个科室，其余归为"其他"
-        result.sort((a, b) => b.value - a.value);
-        
-        if (result.length > 6) {
-            const topDepts = result.slice(0, 6);
-            const otherSum = result.slice(6).reduce((sum, item) => sum + item.value, 0);
-            
-            topDepts.push({ name: '其他科室', value: otherSum });
-            return topDepts;
-        }
-        
-        return result;
+        return [...groups].map(([name, group]) => ({name, value: total(group, key)}));
     }
-    
-    // 处理住院量数据
-    function processInpatientData(workloadData) {
-        // 按科室聚合住院量数据
-        const departmentMap = {};
-        
-        workloadData.forEach(item => {
-            if (!departmentMap[item.department]) {
-                departmentMap[item.department] = 0;
-            }
-            departmentMap[item.department] += item.inpatient_count;
-        });
-        
-        // 转换为图表所需的格式
-        const result = [];
-        for (const [dept, count] of Object.entries(departmentMap)) {
-            result.push({ name: dept, value: count });
-        }
-        
-        // 按数量排序并获取前6个科室，其余归为"其他"
-        result.sort((a, b) => b.value - a.value);
-        
-        if (result.length > 6) {
-            const topDepts = result.slice(0, 6);
-            const otherSum = result.slice(6).reduce((sum, item) => sum + item.value, 0);
-            
-            topDepts.push({ name: '其他科室', value: otherSum });
-            return topDepts;
-        }
-        
-        return result;
+    function distribution(index, rows, key, label) {
+        const data = byDepartment(rows, key);
+        if (!data.length) return emptyChart(index, '暂无数据');
+        if (data.some(item => item.value === null)) return emptyChart(index, '数据不完整，无法汇总');
+        if (!charts[index]) return emptyChart(index, '图表组件未加载');
+        charts[index].setOption({tooltip: {trigger: 'item'}, legend: {orient: 'vertical', right: 10, top: 'center'}, series: [{name: label, type: 'pie', radius: ['40%', '70%'], data}]}, true);
     }
-    
-    // 处理趋势数据
-    function processTrendData(workloadData) {
-        // 获取前5个最繁忙的科室
-        const departmentWorkload = {};
-        
-        workloadData.forEach(item => {
-            // 确保item.department和item.total_count都存在
-            if (!item.department || item.total_count === undefined) {
-                console.log('数据项缺少department或total_count字段:', item);
-                return;
-            }
-            
-            if (!departmentWorkload[item.department]) {
-                departmentWorkload[item.department] = 0;
-            }
-            departmentWorkload[item.department] += item.total_count;
-        });
-        
-        // 检查是否有有效的科室工作量数据
-        if (Object.keys(departmentWorkload).length === 0) {
-            console.error('没有可用的科室工作量数据');
-            return { xAxis: [], series: [] };
+    function trend(rows, key) {
+        if (!key) return emptyChart(2, '该指标未提供数据');
+        const valid = rows.filter(row => typeof row.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(row.date));
+        if (!valid.length) return emptyChart(2, '暂无数据');
+        const observedMonths = [...new Set(valid.map(row => row.date.slice(0, 7)))].sort();
+        const months = [];
+        let [year, month] = observedMonths[0].split('-').map(Number);
+        const last = observedMonths[observedMonths.length - 1];
+        while (year && month >= 1 && month <= 12 && months.length < 1200) {
+            const current = `${year}-${String(month).padStart(2, '0')}`;
+            if (current > last) break;
+            months.push(current);
+            if (++month === 13) { year++; month = 1; }
         }
-        
-        const topDepartments = Object.entries(departmentWorkload)
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 5)
-            .map(item => item[0]);
-            
-        console.log('选择的顶级科室:', topDepartments);
-        
-        // 按月份聚合数据
-        const monthlyData = {};
-        
-        workloadData.forEach(item => {
-            // 检查日期有效性
-            if (!item.date) {
-                console.log('数据项缺少date字段:', item);
-                return;
-            }
-            
-            try {
-                const date = new Date(item.date);
-                const monthKey = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
-                
-                if (!monthlyData[monthKey]) {
-                    monthlyData[monthKey] = {};
-                    topDepartments.forEach(dept => {
-                        monthlyData[monthKey][dept] = 0;
-                    });
-                }
-                
-                if (topDepartments.includes(item.department)) {
-                    monthlyData[monthKey][item.department] += item.total_count;
-                }
-            } catch (e) {
-                console.error('处理日期时出错:', item.date, e);
-            }
-        });
-        
-        // 构建x轴数据（月份）并确保按时间顺序排序
-        const months = Object.keys(monthlyData).sort();
-        console.log('可用月份数据:', months);
-        
-        // 如果没有月份数据，提供提示
-        if (months.length === 0) {
-            console.error('没有可用的月份数据');
-            return { xAxis: [], series: [] };
-        }
-        
-        // 构建各个科室的系列数据
-        const series = topDepartments.map(dept => {
-            const data = months.map(month => monthlyData[month][dept] || 0);
-            console.log(`科室 ${dept} 的月度数据:`, data);
-            
-            return {
-                name: dept,
-                type: 'line',
-                stack: '总量',
-                areaStyle: {},
-                emphasis: { focus: 'series' },
-                data: data
-            };
-        });
-        
-        // 格式化月份显示
-        const formattedMonths = months.map(month => {
-            const [year, monthNum] = month.split('-');
-            return `${year}年${monthNum}月`;
-        });
-        
-        return {
-            xAxis: formattedMonths,
-            series: series
-        };
+        if (!months.length || months[months.length - 1] !== last) return emptyChart(2, '日期数据异常，无法绘制趋势');
+        const departments = [...new Set(valid.map(row => row.department || '未分类'))];
+        const series = departments.map(dept => ({name: dept, type: 'line', connectNulls: false,
+            data: months.map(month => total(valid.filter(row => row.date.startsWith(month) && (row.department || '未分类') === dept), key))}));
+        if (!series.some(item => item.data.some(numeric))) return emptyChart(2, '数据不完整，无法汇总');
+        if (!charts[2]) return emptyChart(2, '图表组件未加载');
+        charts[2].setOption({tooltip: {trigger: 'axis'}, legend: {data: departments}, grid: {top: 70, containLabel: true}, xAxis: {type: 'category', data: months}, yAxis: {type: 'value'}, series}, true);
     }
-    
-    // 更新门诊量图表
-    function updateOutpatientChart(chart, data) {
-        const option = {
-            tooltip: {
-                trigger: 'item',
-                formatter: '{a} <br/>{b}: {c} ({d}%)'
-            },
-            legend: {
-                orient: 'vertical',
-                right: 10,
-                top: 'center',
-                data: data.map(item => item.name)
-            },
-            series: [
-                {
-                    name: '门诊量',
-                    type: 'pie',
-                    radius: ['40%', '70%'],
-                    avoidLabelOverlap: false,
-                    itemStyle: {
-                        borderRadius: 5,
-                        borderColor: '#fff',
-                        borderWidth: 2
-                    },
-                    label: {
-                        show: false,
-                        position: 'center'
-                    },
-                    emphasis: {
-                        label: {
-                            show: true,
-                            fontSize: '18',
-                            fontWeight: 'bold'
-                        }
-                    },
-                    labelLine: {
-                        show: false
-                    },
-                    data: data
-                }
-            ]
-        };
-        chart.setOption(option);
-    }
-    
-    // 更新住院量图表
-    function updateInpatientChart(chart, data) {
-        const option = {
-            tooltip: {
-                trigger: 'item',
-                formatter: '{a} <br/>{b}: {c} ({d}%)'
-            },
-            legend: {
-                orient: 'vertical',
-                right: 10,
-                top: 'center',
-                data: data.map(item => item.name)
-            },
-            series: [
-                {
-                    name: '住院量',
-                    type: 'pie',
-                    radius: ['40%', '70%'],
-                    avoidLabelOverlap: false,
-                    itemStyle: {
-                        borderRadius: 5,
-                        borderColor: '#fff',
-                        borderWidth: 2
-                    },
-                    label: {
-                        show: false,
-                        position: 'center'
-                    },
-                    emphasis: {
-                        label: {
-                            show: true,
-                            fontSize: '18',
-                            fontWeight: 'bold'
-                        }
-                    },
-                    labelLine: {
-                        show: false
-                    },
-                    data: data
-                }
-            ]
-        };
-        chart.setOption(option);
-    }
-    
-    // 更新趋势图表
-    function updateTrendChart(chart, data) {
-        if (!chart) {
-            console.error('趋势图表对象不存在');
-            return;
-        }
-        
-        if (!data || !data.xAxis || !data.series) {
-            console.error('趋势图表数据无效:', data);
-            // 设置一个默认的空图表，避免错误
-            chart.setOption({
-                title: {
-                    text: '暂无数据',
-                    left: 'center',
-                    top: 'center',
-                    textStyle: {
-                        color: '#999',
-                        fontSize: 14,
-                        fontWeight: 'normal'
-                    }
-                }
-            });
-            return;
-        }
-        
-        console.log('正在更新趋势图表:', {
-            xAxis: data.xAxis,
-            seriesCount: data.series.length,
-            firstSeries: data.series[0]
-        });
-        
+    async function load() {
+        const requestId = ++sequence;
+        let range;
+        try { range = dates(); } catch (error) { kpis.forEach(el => el.textContent = '暂无数据'); containers.forEach((_, i) => emptyChart(i, '暂无数据')); message(error.message); return; }
+        kpis.forEach(el => el.textContent = '加载中');
+        containers.forEach((_, i) => emptyChart(i, '加载中'));
+        message('正在加载科室汇总数据…');
         try {
-            const option = {
-                tooltip: {
-                    trigger: 'axis'
-                },
-                legend: {
-                    data: data.series.map(item => item.name)
-                },
-                grid: {
-                    left: '3%',
-                    right: '4%',
-                    bottom: '3%',
-                    containLabel: true
-                },
-                xAxis: {
-                    type: 'category',
-                    boundaryGap: false,
-                    data: data.xAxis
-                },
-                yAxis: {
-                    type: 'value'
-                },
-                series: data.series
-            };
-            chart.setOption(option);
-            console.log('趋势图表更新成功');
+            const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+            const department = departmentFilter.value;
+            const response = await fetch('/analytics/api/department/workload', {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf}, body: JSON.stringify({...range, departments: department === '所有科室' ? [] : [department]})});
+            const result = await response.json();
+            if (!response.ok || !result.success || !Array.isArray(result.data)) throw new Error('科室工作量数据加载失败，请稍后重试。');
+            if (requestId !== sequence) return;
+            const rows = result.data;
+            ['outpatient_count', 'inpatient_count', 'surgery_count'].forEach((key, i) => {
+                const value = total(rows, key);
+                kpis[i].textContent = value === null ? (rows.length ? '数据不完整' : '暂无数据') : value.toLocaleString();
+            });
+            kpis[3].textContent = '暂无数据';
+            distribution(0, rows, 'outpatient_count', '门诊量');
+            distribution(1, rows, 'inpatient_count', '住院量');
+            document.querySelector('#trendChartContainer').previousElementSibling.querySelector('.chart-title').textContent = `科室${metricFilter.value}趋势变化`;
+            trend(rows, metricKeys[metricFilter.value]);
+            const unavailable = !metricKeys[metricFilter.value] ? ' 所选收入或成本未由工作量接口提供。' : '';
+            message((rows.length ? `统计范围 ${range.start_date} 至 ${range.end_date}。数据来源：科室工作量汇总表。` : '所选范围暂无科室工作量记录。') + unavailable);
         } catch (error) {
-            console.error('趋势图表更新失败:', error);
+            if (requestId !== sequence) return;
+            kpis.forEach(el => el.textContent = '加载失败');
+            containers.forEach((_, i) => emptyChart(i, '加载失败'));
+            message('科室工作量数据加载失败，请稍后重试。');
         }
     }
-    
-    // 显示加载状态
-    function showLoading(charts) {
-        charts.forEach(chart => {
-            chart.showLoading({
-                text: '数据加载中...',
-                color: '#1890ff',
-                textColor: '#000',
-                maskColor: 'rgba(255, 255, 255, 0.8)'
-            });
-        });
-    }
-    
-    // 隐藏加载状态
-    function hideLoading(charts) {
-        charts.forEach(chart => {
-            chart.hideLoading();
-        });
-    }
-    
-    // 显示错误信息
-    function showError(charts, message) {
-        charts.forEach(chart => {
-            chart.hideLoading();
-            chart.setOption({
-                title: {
-                    text: '加载失败',
-                    subtext: message,
-                    left: 'center',
-                    textStyle: {
-                        color: '#999',
-                        fontSize: 14
-                    },
-                    subtextStyle: {
-                        color: '#f5222d'
-                    }
-                }
-            });
-        });
-    }
+    fetch('/analytics/api/department/list', {credentials: 'same-origin'}).then(response => {
+        if (!response.ok) throw new Error();
+        return response.json();
+    }).then(result => {
+        if (!result.success || !Array.isArray(result.data)) return;
+        const selected = departmentFilter.value;
+        departmentFilter.replaceChildren(new Option('所有科室', '所有科室'));
+        result.data.filter(name => typeof name === 'string' && name).forEach(name => departmentFilter.add(new Option(name, name)));
+        if ([...departmentFilter.options].some(option => option.value === selected)) departmentFilter.value = selected;
+    }).catch(() => {});
+    dateFilter.addEventListener('change', () => document.getElementById('custom-dates').hidden = dateFilter.value !== '自定义');
+    document.getElementById('apply-filter').addEventListener('click', load);
+    document.getElementById('reset-filter').addEventListener('click', () => {
+        dateFilter.selectedIndex = departmentFilter.selectedIndex = metricFilter.selectedIndex = 0;
+        document.getElementById('custom-dates').hidden = true;
+        load();
+    });
+    window.addEventListener('resize', () => charts.forEach(chart => chart?.resize()));
+    load();
 });
-    </script>
-{% endblock %} 
+</script>
+{% endblock %}

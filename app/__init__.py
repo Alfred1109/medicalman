@@ -1,5 +1,6 @@
+import importlib
+import sys
 from flask import Flask, render_template, request, g, jsonify
-from flask_session import Session
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, current_user
 from flask_wtf.csrf import CSRFProtect
@@ -7,10 +8,23 @@ import os
 from datetime import timedelta, datetime
 import logging
 from logging.handlers import RotatingFileHandler
-from app.config import DevelopmentConfig as Config
+from app.config import DevelopmentConfig, config_dict
 from pathlib import Path
 from werkzeug.middleware.proxy_fix import ProxyFix
-import sqlite3
+
+
+def _import_session_class():
+    """避免项目根目录的 flask_session 运行目录遮蔽第三方包。"""
+    project_root = Path(__file__).resolve().parent.parent
+    original_sys_path = list(sys.path)
+    try:
+        sys.path = [
+            path for path in sys.path
+            if Path(path or os.getcwd()).resolve() != project_root
+        ]
+        return importlib.import_module('flask_session').Session
+    finally:
+        sys.path = original_sys_path
 
 # 修改导入ydata_profiling的方式，使其不会重复打印提示信息
 try:
@@ -29,6 +43,7 @@ except ImportError:
 
 # 初始化扩展
 db = SQLAlchemy()
+Session = _import_session_class()
 session = Session()
 login_manager = LoginManager()
 csrf = CSRFProtect()
@@ -36,9 +51,11 @@ csrf = CSRFProtect()
 @login_manager.user_loader
 def load_user(user_id):
     """加载用户对象"""
-    return User.query.get(int(user_id))
+    from app.models.user import User
 
-def create_app(config_name=None):
+    return db.session.get(User, int(user_id))
+
+def create_app(config_name=None, overrides=None):
     """
     应用工厂函数，创建并配置Flask应用
     
@@ -52,28 +69,44 @@ def create_app(config_name=None):
                 template_folder='../templates',
                 static_folder='../static')
     
+    env_name = (config_name or os.environ.get('FLASK_ENV') or 'development').lower()
+    config_class = config_dict.get(env_name, DevelopmentConfig)
+
     # 加载配置
-    app.config.from_object(Config)
+    app.config.from_object(config_class)
     
-    # 从环境变量加载配置
+    app.config.update(DEMO_MODE=False, ANALYSIS_ROLES=['admin', 'analyst'],
+                      ANALYSIS_MODEL_ENABLED=False, ANALYSIS_WORKERS=2,
+                      ANALYSIS_TODAY=None, ANALYSIS_WATCH_INTERVAL=3600)
     app.config.from_prefixed_env()
-    
-    # 禁用CSRF保护，仅用于开发环境
-    if app.config.get('ENV', 'development') == 'development' and not app.config.get('WTF_CSRF_ENABLED', True):
-        app.config['WTF_CSRF_ENABLED'] = False
-        app.logger.warning('开发环境: CSRF保护已禁用，生产环境请启用')
-    
-    # 确保实例文件夹存在
-    os.makedirs('instance', exist_ok=True)
-    
-    # 确保会话文件夹存在
-    os.makedirs('flask_session', exist_ok=True)
-    
-    # 修正数据库URI，使用绝对路径
-    db_path = os.path.abspath(os.path.join(os.getcwd(), 'instance', 'medical_workload.db'))
+    if overrides:
+        app.config.update(overrides)
+    if hasattr(config_class, 'init_app'):
+        config_class.init_app(app)
+
+    # SQLAlchemy、统计 SQL 和后台任务一律以当前应用为准。
+    # 演示库有独立路径，不能通过传入其他数据库地址来开启演示写入。
+    db_path = Path(app.config['DATABASE_PATH']).resolve()
+    if app.config['DEMO_MODE'] is True:
+        if env_name == 'production':
+            raise ValueError('生产环境不能开启演示模式。')
+        demo = Path(app.instance_path) / 'demo' / 'demonstration.sqlite3'
+        if demo.resolve() == db_path or demo.is_symlink() or demo.parent.is_symlink():
+            raise ValueError('演示数据库必须独立。')
+        db_path = demo
+        app.config.update(SESSION_COOKIE_NAME='medicalman_demo',
+                          SESSION_FILE_DIR=str(demo.parent / 'sessions'))
+    else:
+        app.config['DEMO_MODE'] = False
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    app.config['DATABASE_PATH'] = str(db_path)
     app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{db_path}'
-    app.logger.info(f'修正后的数据库URI: {app.config["SQLALCHEMY_DATABASE_URI"]}')
-    
+    app.config['ANALYSIS_ROOT'] = str(db_path.with_name(db_path.name + '.analysis'))
+    if not isinstance(app.config['ANALYSIS_ROLES'], (tuple, list)):
+        raise ValueError('ANALYSIS_ROLES 应为角色列表。')
+    from app.services.access import protect_analysis
+    app.before_request(protect_analysis)
+
     # 初始化扩展
     db.init_app(app)
     session.init_app(app)
@@ -84,30 +117,6 @@ def create_app(config_name=None):
     login_manager.login_view = 'auth.login'
     login_manager.login_message = '请先登录'
     login_manager.login_message_category = 'warning'
-    
-    # 设置登录重定向URL
-    login_manager.login_url = '/auth/login'
-    
-    # 设置登录后的重定向视图
-    login_manager.login_view = 'auth.login'
-    login_manager.login_message = '请先登录'
-    login_manager.login_message_category = 'warning'
-    
-    # 设置CSRF豁免的路由
-    csrf_exempt_routes = [
-        '/login', 
-        '/api/login', 
-        '/api/register', 
-        '/api/dashboard/metrics', 
-        '/api/dashboard/metrics_get',
-        '/api/dashboard/export_report',
-        '/api/query',
-        '/test_chat/query'
-    ]
-    
-    # 添加CSRF豁免
-    for route in csrf_exempt_routes:
-        csrf.exempt(route)
     
     # 注册蓝图
     register_blueprints(app)
@@ -121,28 +130,38 @@ def create_app(config_name=None):
     # 初始化日志
     init_logger(app)
     
-    # 数据库初始化
     with app.app_context():
-        # 初始化数据库
-        app.logger.info('开始初始化数据库...')
-        # 添加调试输出
-        db_uri = app.config.get('SQLALCHEMY_DATABASE_URI', '未设置')
-        app.logger.info(f'数据库URI: {db_uri}')
-        if 'DATABASE_PATH' in app.config:
-            app.logger.info(f'数据库路径: {app.config["DATABASE_PATH"]}')
-            app.logger.info(f'数据库路径是否存在: {os.path.exists(app.config["DATABASE_PATH"])}')
-        # 创建数据库表
+        # 只创建应用自身的 ORM 表。常规启动不进行业务数据播种或重建。
         db.create_all()
-        app.logger.info('数据库初始化完成')
-        
-        # 初始化演示数据
-        try:
-            from app.utils.demo_data_generator import DemoDataGenerator
-            DemoDataGenerator.initialize_all_demo_data()
-            app.logger.info('演示数据初始化完成')
-        except Exception as e:
-            app.logger.error(f'初始化演示数据时出错: {str(e)}')
-    
+
+    @app.cli.command("seed-demo")
+    def seed_demo():
+        """只向显式选择的隔离演示库生成样例。"""
+        import click
+        if not app.config['DEMO_MODE']:
+            raise click.ClickException('请先以 FLASK_DEMO_MODE=true 启动独立演示环境。')
+        from app.utils.demo_data_generator import DemoDataGenerator
+        if not DemoDataGenerator.initialize_all_demo_data():
+            raise click.ClickException('演示数据生成未完成。')
+        click.echo('独立演示库已初始化。')
+
+    import click
+
+    @app.cli.command('analysis-role')
+    @click.argument('username')
+    @click.argument('role', type=click.Choice(['analyst', 'user']))
+    def analysis_role(username, role):
+        """由本机运维显式授予或撤销已有普通账号的分析权限。"""
+        from app.models.user import User
+        user = User.query.filter_by(username=username).one_or_none()
+        if not user or user.role not in ('analyst', 'user'):
+            raise click.ClickException('未找到可变更的普通或分析师账号。')
+        user.role = role
+        db.session.commit()
+        click.echo(f'账号 {username} 的角色已设为 {role}。')
+
+    from app.services.analysis_tasks import install_tasks
+    install_tasks(app)
     return app
 
 def register_blueprints(app):
@@ -178,6 +197,14 @@ def register_blueprints(app):
 def register_error_handlers(app):
     """注册错误处理器"""
     
+    from flask_wtf.csrf import CSRFError
+
+    @app.errorhandler(CSRFError)
+    def expired_form(error):
+        if request.is_json or request.blueprint == 'ai_chat':
+            return jsonify(success=False, message='会话校验失败，请刷新页面后重试。'), 400
+        return error
+
     @app.errorhandler(404)
     def page_not_found(e):
         return render_template('errors/404.html'), 404
@@ -188,6 +215,8 @@ def register_error_handlers(app):
 
 def register_context_processors(app):
     """注册上下文处理器"""
+    # 仅在显式准备好本机资源后切换。应用启动和请求均不会下载依赖。
+    app.config['LOCAL_ANALYSIS_ASSETS'] = (Path(app.static_folder) / 'analysis-vendor').is_dir()
     
     @app.context_processor
     def inject_current_year():
@@ -209,4 +238,4 @@ def init_logger(app):
     file_handler.setLevel(logging.INFO)
     app.logger.addHandler(file_handler)
     app.logger.setLevel(logging.INFO)
-    app.logger.info('医疗工作量系统启动') 
+    app.logger.info('医疗工作量系统启动')

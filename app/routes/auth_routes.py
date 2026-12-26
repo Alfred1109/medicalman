@@ -2,39 +2,25 @@
 认证路由模块 - 处理用户认证相关的路由
 """
 from flask import Blueprint, render_template, redirect, url_for, request, flash, session, current_app, jsonify, Response
-from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3
-import traceback
 from functools import wraps
-import random
-import string
-from io import BytesIO
-from PIL import Image, ImageDraw, ImageFont
-from datetime import datetime, timedelta
-import secrets
 import logging
-import json
-from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
-from flask_wtf.csrf import CSRFProtect
+from flask_login import login_user, logout_user, current_user
 
 from app.utils.database import db_cursor
-from app.utils.security import verify_captcha, generate_captcha
-from app.utils.logger import log_user_login, log_error, log_auth_activity
+from app.utils.security import generate_captcha
+from app.utils.logger import log_auth_activity
 from app.config import config
 from app.models.user import User
-from app import db
+from app import db, csrf
 
 # 创建蓝图
 auth_bp = Blueprint('auth', __name__, url_prefix='/auth')
-
-# 创建 CSRF 保护实例
-csrf = CSRFProtect()
 
 # 登录验证装饰器
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
+        if not current_user.is_authenticated:
             return redirect(url_for('auth.login', next=request.url))
         return f(*args, **kwargs)
     return decorated_function
@@ -43,13 +29,12 @@ def login_required(f):
 def api_login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
+        if not current_user.is_authenticated:
             return jsonify({'error': '未授权访问', 'code': 401}), 401
         return f(*args, **kwargs)
     return decorated_function
 
 @auth_bp.route('/login', methods=['GET', 'POST'])
-@csrf.exempt  # 豁免CSRF验证
 def login():
     """
     处理用户登录请求
@@ -58,12 +43,12 @@ def login():
     POST: 处理登录表单提交
     """
     # 如果用户已登录，重定向到仪表盘
-    if 'user_id' in session:
+    if current_user.is_authenticated:
         return redirect(url_for('dashboard.index'))
     
     # 获取next参数，如果没有则默认为仪表盘
     next_url = request.args.get('next') or request.form.get('next')
-    if not next_url or not next_url.startswith('/'):
+    if not next_url or not next_url.startswith('/') or next_url.startswith('//') or chr(92) in next_url:
         next_url = url_for('dashboard.index')
     
     if request.method == 'GET':
@@ -133,6 +118,7 @@ def logout():
     """处理用户登出请求"""
     user_id = current_user.id
     logout_user()
+    session.clear()
     log_auth_activity(user_id, 'logout', 'success')
     return redirect(url_for('auth.login'))
 
@@ -148,6 +134,13 @@ def register():
         password = data.get('password')
         email = data.get('email')
         
+        captcha = data.get('captcha')
+        if not isinstance(captcha, str) or not captcha or captcha.lower() != session.pop('captcha', '').lower():
+            return jsonify(success=False, message='验证码错误。'), 400
+        if not all(isinstance(value, str) and value.strip() for value in (username, email, password)):
+            return jsonify(success=False, message='用户名、邮箱和密码为必填项。'), 400
+        if len(password) < 8 or len(username) > 64 or len(email) > 120:
+            return jsonify(success=False, message='请核对用户名、邮箱长度和密码要求。'), 400
         # 检查用户名是否已存在
         if User.query.filter_by(username=username).first():
             return jsonify({
@@ -170,7 +163,8 @@ def register():
         })
         
     except Exception as e:
-        logging.error(f"注册过程发生错误: {str(e)}")
+        db.session.rollback()
+        logging.error('注册未完成 (%s)', type(e).__name__)
         return jsonify({
             'success': False,
             'message': '注册过程发生错误，请稍后重试'
@@ -209,7 +203,8 @@ def profile():
     if not user:
         flash("用户信息不存在", "danger")
         return redirect(url_for('auth.login'))
-    
+    user = dict(user)
+
     # 用户信息
     user_info = {
         'id': user.get('id'),
@@ -218,4 +213,4 @@ def profile():
         'email': user.get('email', '')
     }
     
-    return render_template('auth/profile.html', user=user_info) 
+    return render_template('auth/profile.html', user=user_info)

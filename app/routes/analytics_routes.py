@@ -2,11 +2,10 @@
 数据分析路由模块
 提供数据分析和可视化API
 """
-from flask import Blueprint, request, jsonify, render_template, current_app, Response, make_response
+from flask import Blueprint, request, jsonify, render_template, current_app, Response, make_response, send_file
 import json
 import pandas as pd
 import traceback
-import random
 import time
 import numpy as np
 from datetime import datetime, timedelta
@@ -19,67 +18,24 @@ import tempfile
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from flask_login import login_required, current_user
+from flask_login import current_user
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import BadRequest, InternalServerError
-from flask_wtf.csrf import CSRFProtect
-from functools import wraps
 
 from app.utils.data_analysis import DataAnalyzer, DataVisualizer, generate_plotly_chart_for_sql
 from app.routes.auth_routes import login_required, api_login_required
-from app.utils.database import get_outpatient_data, get_completion_rate, get_db_connection, execute_query, execute_query_to_dataframe
+from app.services.safe_query import analysis_connection as get_db_connection
+from app.services.safe_query import read_query
+from app.services.metrics import query_metric, MetricError
+from app.services.analysis_experts import comparable_months
+from app.services.topic_summary import topic_page
 # 导入API错误处理装饰器
 from app.utils.error_handler import api_error_handler, ApiError, ErrorCode
 from app.utils.utils import date_range_to_dates
 
-# 创建CSRF保护
-csrf = CSRFProtect()
 
-# 修改后的API登录装饰器，临时禁用登录验证以便测试
-def api_login_required(f):
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        # 临时绕过登录验证，用于测试
-        # 在实际使用时应恢复正常验证逻辑
-        return f(*args, **kwargs)
-        
-        # 原验证逻辑
-        # if 'user_id' not in session:
-        #     return jsonify({'error': '未授权访问', 'code': 401}), 401
-        # return f(*args, **kwargs)
-    return decorated_function
-
-# 创建蓝图
+# 所有分析接口使用统一登录校验和应用的 CSRF 保护。
 analytics_bp = Blueprint('analytics', __name__, url_prefix='/analytics')
-
-# CSRF豁免API路径列表
-csrf_exempt_paths = [
-    '/api/department/workload',
-    '/api/department/efficiency',
-    '/api/department/resources',
-    '/api/department/revenue',
-    '/api/finance/trend',
-    '/api/finance/composition',
-    '/api/finance/department',
-    '/api/doctor/performance',
-    '/api/patient/distribution'
-]
-
-# 设置CSRF豁免路由
-@analytics_bp.before_request
-def csrf_exempt_apis():
-    """为API路由设置CSRF豁免"""
-    # 获取当前请求路径（相对于蓝图前缀）
-    request_path = request.path
-    if request_path.startswith('/analytics'):
-        request_path = request_path[len('/analytics'):]
-    
-    # 检查是否在豁免列表中
-    if any(request_path.startswith(path) for path in csrf_exempt_paths):
-        # 仅对POST请求启用CSRF豁免
-        if request.method == 'POST':
-            current_app.logger.debug(f"为路径应用CSRF豁免: {request_path}")
-            csrf.exempt(analytics_bp)
 
 @analytics_bp.route('/')
 @login_required
@@ -104,12 +60,10 @@ def generate_profile_report():
         if not query:
             return jsonify({'error': '查询语句为空'}), 400
             
-        # 生成报告
-        report_html = DataAnalyzer.generate_profile_report_for_query(
-            query=query,
-            title=title,
-            minimal=minimal
-        )
+        df = pd.DataFrame(read_query(query))
+        if df.empty:
+            return jsonify({'success': False, 'error': '查询结果为空'}), 404
+        report_html = DataAnalyzer.generate_profile_report(df, title=title, minimal=minimal)
         
         return jsonify({
             'success': True,
@@ -182,7 +136,7 @@ def create_pivot_table():
             return jsonify({'error': '参数不完整'}), 400
             
         # 执行查询
-        df = Database.query_to_dataframe(query)
+        df = pd.DataFrame(read_query(query))
         
         if df.empty:
             return jsonify({'error': '查询结果为空'}), 400
@@ -226,7 +180,7 @@ def generate_correlation():
             return jsonify({'error': '查询语句为空'}), 400
             
         # 执行查询
-        df = Database.query_to_dataframe(query)
+        df = pd.DataFrame(read_query(query))
         
         if df.empty:
             return jsonify({'error': '查询结果为空'}), 400
@@ -262,7 +216,7 @@ def generate_dashboard():
             return jsonify({'error': '查询语句为空'}), 400
             
         # 执行查询
-        df = Database.query_to_dataframe(query)
+        df = pd.DataFrame(read_query(query))
         
         if df.empty:
             return jsonify({'error': '查询结果为空'}), 400
@@ -296,187 +250,103 @@ def outpatient_analysis():
 def get_outpatient_trends():
     """获取门诊量趋势分析"""
     try:
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({'error': '请求数据为空'}), 400
-            
+        data = request.get_json(silent=True) or {}
+        if data.get('specialty'):
+            return jsonify({'success': False, 'error': '当前就诊记录未提供可核验的专科维度'}), 400
         department = data.get('department')
-        specialty = data.get('specialty')
-        start_date = data.get('start_date')
-        end_date = data.get('end_date')
-        
-        # 获取门诊量数据
-        df = get_outpatient_data(
-            department=department,
-            specialty=specialty,
-            start_date=start_date,
-            end_date=end_date
-        )
-        
-        if df.empty:
-            return jsonify({'error': '未找到符合条件的数据'}), 404
-            
-        # 分析门诊量趋势
-        groupby_column = None
-        if data.get('group_by'):
-            groupby_column = data.get('group_by')
-            
+        group = data.get('group_by')
+        if group not in (None, '', '科室'):
+            return jsonify({'success': False, 'error': '目前只支持按科室分组'}), 400
+        with get_db_connection() as conn:
+            result = query_metric(conn, 'outpatient', data.get('start_date'), data.get('end_date'),
+                                  departments=[department] if department else (), grain='month', by_department=group == '科室')
+        rows = result['rows']
+        if not rows:
+            return jsonify({'success': False, 'error': '所选范围没有门诊记录', 'warnings': result['warnings']}), 404
+        df = pd.DataFrame([{'日期': item['period'] + '-01', '数量': item['value'], '科室': item['department']} for item in rows])
+        window = (result['start'], result['end'])
+        today = current_app.config.get('ANALYSIS_TODAY') or datetime.now().date().isoformat()
+        def comparable(previous, current):
+            return current < today[:7] and comparable_months(previous, current, window)
         analysis_result = DataAnalyzer.analyze_outpatient_trends(
-            df=df,
-            time_column='日期',
-            value_column='数量',
-            groupby_column=groupby_column
-        )
-        
-        # 生成趋势图
-        fig = DataVisualizer.create_outpatient_trend_chart(
-            df=df,
-            x='日期',
-            y='数量',
-            color=groupby_column,
-            title="门诊量趋势分析"
-        )
-        
-        return jsonify({
-            'success': True,
-            'analysis': analysis_result,
-            'chart_data': json.loads(fig.to_json()) if fig else None
-        })
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'error': f'门诊量趋势分析出错: {str(e)}'}), 500
+            df, '日期', '数量', '科室' if group == '科室' else None,
+            comparable=comparable, last_month=window[1][:7])
+        if (window[1] >= today or window[0][-2:] != '01'
+                or not pd.Timestamp(window[1]).is_month_end):
+            result['warnings'].append('选取范围包含未结束或不足整月的期间，起止日期不可比时不计算环比。')
+        fig = DataVisualizer.create_outpatient_trend_chart(df, x='日期', y='数量', color='科室' if group == '科室' else None, title='门诊量趋势分析')
+        return jsonify({'success': True, 'analysis': analysis_result, 'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': result})
+    except MetricError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception:
+        current_app.logger.exception('门诊趋势分析失败')
+        return jsonify({'success': False, 'error': '门诊趋势分析失败'}), 500
 
 @analytics_bp.route('/api/outpatient/completion-rate', methods=['POST'])
 @api_login_required
 def get_completion_rate():
     """获取目标完成率分析"""
     try:
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({'error': '请求数据为空'}), 400
-            
-        year = data.get('year')
-        month = data.get('month')
-        
-        # 获取目标完成率数据
-        df = get_completion_rate(year=year, month=month)
-        
+        data = request.get_json(silent=True) or {}
+        year, month = int(data.get('year', 0)), int(data.get('month', 0))
+        if not 1000 <= year <= 9999 or not 1 <= month <= 12:
+            return jsonify({'success': False, 'error': '请提供有效年份和月份，以核对目标口径'}), 400
+        group = data.get('group_by')
+        if group not in (None, '', '科室', '专科'):
+            return jsonify({'success': False, 'error': '不支持该分组'}), 400
+        import calendar
+        start = f'{year:04d}-{month:02d}-01'
+        end = f'{year:04d}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}'
+        with get_db_connection() as conn:
+            evidence = query_metric(conn, 'performance', start, end, grain='month')
+        df = pd.DataFrame([{'科室': row['department'], '专科': row['specialty'],
+                            '实际量': row['actual'], '目标值': row['target']}
+                           for row in evidence['matched_details']])
         if df.empty:
-            return jsonify({'error': '未找到符合条件的数据'}), 404
-            
-        # 分析目标完成率
-        groupby_column = None
-        if data.get('group_by'):
-            groupby_column = data.get('group_by')
-            
-        analysis_result = DataAnalyzer.analyze_completion_rate(
-            df=df,
-            actual_column='实际量',
-            target_column='目标值',
-            rate_column='完成率',
-            groupby_column=groupby_column
-        )
-        
-        # 生成完成率图表
-        fig = DataVisualizer.create_completion_rate_chart(
-            df=df,
-            x='科室' if groupby_column != '科室' else '专科',
-            y='完成率',
-            target_column='目标值',
-            actual_column='实际量',
-            title="目标完成率分析"
-        )
-        
-        return jsonify({
-            'success': True,
-            'analysis': analysis_result,
-            'chart_data': json.loads(fig.to_json()) if fig else None
-        })
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'error': f'目标完成率分析出错: {str(e)}'}), 500
+            return jsonify({'success': False, 'error': '该月没有可匹配的目标和实际数据'}), 404
+        analysis_result = DataAnalyzer.analyze_completion_rate(df, '实际量', '目标值', '完成率', group or None)
+        if 'error' in analysis_result:
+            return jsonify({'success': False, 'error': analysis_result['error']}), 422
+        # 同一科室有多个专科时，按分母加权汇总后再画一个柱，避免叠加百分比。
+        dimension = group or '科室'
+        bars = df.groupby(dimension, as_index=False, dropna=False)[['实际量', '目标值']].sum()
+        fig = DataVisualizer.create_completion_rate_chart(bars, x=dimension, y='完成率',
+                     target_column='目标值', actual_column='实际量', title='目标完成率分析')
+        return jsonify({'success': True, 'analysis': analysis_result, 'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': evidence})
+    except MetricError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 409
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': '请输入有效年份和月份'}), 400
+    except Exception:
+        current_app.logger.exception('目标完成率分析失败')
+        return jsonify({'success': False, 'error': '目标数据不可用，请核对数据来源'}), 500
 
 @analytics_bp.route('/api/outpatient/department-comparison', methods=['POST'])
 @api_login_required
 def get_department_comparison():
     """获取科室对比分析"""
     try:
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({'error': '请求数据为空'}), 400
-            
-        start_date = data.get('start_date')
-        end_date = data.get('end_date')
-        
-        # 获取门诊量数据
-        df = get_outpatient_data(
-            start_date=start_date,
-            end_date=end_date
-        )
-        
-        if df.empty:
-            return jsonify({'error': '未找到符合条件的数据'}), 404
-            
-        # 生成科室对比图表
-        fig = DataVisualizer.create_department_comparison_chart(
-            df=df,
-            department_column='科室',
-            value_column='数量',
-            title="科室门诊量对比"
-        )
-        
-        # 按科室汇总数据
-        dept_summary = df.groupby('科室')['数量'].sum().reset_index()
-        dept_summary = dept_summary.sort_values(by='数量', ascending=False)
-        
-        return jsonify({
-            'success': True,
-            'summary_data': dept_summary.to_dict('records'),
-            'chart_data': json.loads(fig.to_json()) if fig else None
-        })
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'error': f'科室对比分析出错: {str(e)}'}), 500
+        data = request.get_json(silent=True) or {}
+        with get_db_connection() as conn:
+            result = query_metric(conn, 'outpatient', data.get('start_date'), data.get('end_date'), grain='total', by_department=True)
+        if not result['rows']:
+            return jsonify({'success': False, 'error': '所选范围没有门诊记录', 'warnings': result['warnings']}), 404
+        df = pd.DataFrame([{'科室': row['department'], '数量': row['value']} for row in result['rows']])
+        fig = DataVisualizer.create_department_comparison_chart(df, department_column='科室', value_column='数量', title='科室门诊量对比')
+        summary = df.sort_values(by='数量', ascending=False).to_dict('records')
+        return jsonify({'success': True, 'summary_data': summary, 'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': result})
+    except MetricError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception:
+        current_app.logger.exception('科室对比分析失败')
+        return jsonify({'success': False, 'error': '科室对比分析失败'}), 500
 
 @analytics_bp.route('/api/test-langchain', methods=['POST'])
 @api_login_required
 def test_langchain():
-    """测试LangChain集成功能"""
-    try:
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({'error': '请求数据为空'}), 400
-            
-        query = data.get('query', '分析门诊量趋势')
-        
-        # 使用LangChain生成SQL
-        from app.services.query_service import process_query_with_langchain
-        
-        # 获取SQL服务实例并测试查询处理
-        result = process_query_with_langchain(query)
-        
-        # 返回结果
-        return jsonify({
-            'success': True,
-            'result': result,
-            'table_mapping': {
-                '门诊量': 'outpatient',
-                '目标值': 'target',
-                'drg_records': 'drg_records'
-            },
-            'message': '测试完成'
-        })
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'error': f'测试LangChain集成出错: {str(e)}', 
-            'traceback': traceback.format_exc()
-        }), 500
+    from app.routes.ai_chat_routes import process_query
+    return process_query()
+
 
 @analytics_bp.route('/test/langchain')
 @login_required
@@ -499,13 +369,13 @@ def department_analysis():
 @login_required
 def doctor_performance():
     """医生绩效页面"""
-    return render_template('analysis/doctor-performance.html')
+    return topic_page('doctor', 'analysis/doctor-performance.html')
 
 @analytics_bp.route('/analysis/patient')
 @login_required
 def patient_analysis():
     """患者分析页面"""
-    return render_template('analysis/patient-analysis.html')
+    return topic_page('patient', 'analysis/patient-analysis.html')
 
 @analytics_bp.route('/analysis/financial')
 @login_required
@@ -517,11 +387,10 @@ def financial_analysis():
 @login_required
 def drg_analysis():
     """DRG分析页面"""
-    return render_template('analysis/drg-analysis.html')
+    return topic_page('drg', 'analysis/drg-analysis.html')
 
 # 科室分析API路由
 @analytics_bp.route('/api/department/workload', methods=['POST'])
-@csrf.exempt
 @api_login_required
 def get_department_workload():
     """获取科室工作量数据"""
@@ -582,7 +451,6 @@ def get_department_workload():
         return jsonify({'success': False, 'message': f'获取科室工作量数据时出错: {str(e)}'}), 500
 
 @analytics_bp.route('/api/department/efficiency', methods=['POST'])
-@csrf.exempt
 @api_login_required
 def get_department_efficiency():
     """获取科室效率数据"""
@@ -638,7 +506,6 @@ def get_department_efficiency():
         return jsonify({'success': False, 'message': f'获取科室效率数据时出错: {str(e)}'}), 500
 
 @analytics_bp.route('/api/department/resources', methods=['POST'])
-@csrf.exempt
 @api_login_required
 def get_department_resources():
     """获取科室资源数据"""
@@ -702,7 +569,6 @@ def get_department_resources():
         return jsonify({'success': False, 'message': f'获取科室资源数据时出错: {str(e)}'}), 500
 
 @analytics_bp.route('/api/department/revenue', methods=['POST'])
-@csrf.exempt
 @api_login_required
 def get_department_revenue():
     """获取科室收入数据"""
@@ -790,7 +656,6 @@ def get_department_list():
 
 # 财务分析API路由
 @analytics_bp.route('/api/finance/summary', methods=['POST'])
-@csrf.exempt
 @api_login_required
 @api_error_handler
 def get_finance_summary():
@@ -804,77 +669,10 @@ def get_finance_summary():
                       error_code=ErrorCode.API_INVALID_PARAMS,
                       http_status=400)
     
-    # 构建查询
-    query = """
-    SELECT date, type, amount
-    FROM finance_summary
-    WHERE date BETWEEN ? AND ?
-    ORDER BY date
-    """
-    
-    params = [start_date, end_date]
-    
-    # 执行查询
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        # 检查表是否存在，如果不存在则创建示例数据
-        cursor.execute("""
-            SELECT name FROM sqlite_master 
-            WHERE type='table' AND name='finance_summary'
-        """)
-        
-        if not cursor.fetchone():
-            # 创建表并插入示例数据
-            current_app.logger.info("创建finance_summary表并插入示例数据")
-            cursor.execute("""
-                CREATE TABLE finance_summary (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    date TEXT NOT NULL,
-                    type TEXT NOT NULL,
-                    amount REAL NOT NULL
-                )
-            """)
-            
-            # 生成示例数据 - 最近12个月的收入和支出
-            import random
-            from datetime import datetime, timedelta
-            
-            end = datetime.strptime(end_date, '%Y-%m-%d') if end_date else datetime.now()
-            for i in range(12):
-                month_date = end - timedelta(days=30*i)
-                date_str = month_date.strftime('%Y-%m-%d')
-                
-                # 收入 - 基础值300万，波动±20%
-                income_base = 3000000
-                income = income_base * (0.8 + 0.4 * random.random())
-                
-                # 支出 - 收入的60-80%
-                expense = income * (0.6 + 0.2 * random.random())
-                
-                cursor.execute(
-                    "INSERT INTO finance_summary (date, type, amount) VALUES (?, ?, ?)",
-                    (date_str, "income", income)
-                )
-                cursor.execute(
-                    "INSERT INTO finance_summary (date, type, amount) VALUES (?, ?, ?)",
-                    (date_str, "expense", expense)
-                )
-            
-            conn.commit()
-        
-        # 查询数据
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-        
-    # 格式化数据
-    result = []
-    for row in rows:
-        result.append({
-            'date': row[0],
-            'type': row[1],
-            'amount': row[2]
-        })
-        
+    result = get_financial_summary_data(start_date, end_date)
+    if not result:
+        return jsonify({'success': False, 'error': '所选时间范围没有财务汇总数据'}), 404
+
     return jsonify({
         'success': True, 
         'data': result,
@@ -885,7 +683,6 @@ def get_finance_summary():
     })
     
 @analytics_bp.route('/api/finance/composition', methods=['POST'])
-@csrf.exempt
 @api_login_required
 @api_error_handler
 def get_finance_composition():
@@ -899,61 +696,71 @@ def get_finance_composition():
                       error_code=ErrorCode.API_INVALID_PARAMS,
                       http_status=400)
     
-    # 构建查询获取所有科室的收入并按类型分组
-    query = """
-    SELECT 
-        SUM(outpatient_income) as outpatient,
-        SUM(inpatient_income) as inpatient,
-        SUM(drug_income) as drug,
-        SUM(examination_income) as examination,
-        SUM(surgery_income) as surgery,
-        SUM(other_income) as other
-    FROM department_revenue
-    WHERE date BETWEEN ? AND ?
-    """
-    
-    params = [start_date, end_date]
-    
-    # 执行查询
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-        
-    # 检查是否有数据返回
-    if not row or all(x is None for x in row):
-        # 如果没有数据，生成模拟数据
-        result = {
-            'outpatient': 1200000,
-            'inpatient': 1800000,
-            'drug': 850000,
-            'examination': 650000,
-            'surgery': 750000,
-            'other': 350000
-        }
-        current_app.logger.warning(f"未找到财务数据，使用模拟数据: {start_date} to {end_date}")
-    else:
-        # 格式化数据
-        result = {
-            'outpatient': row[0] or 0,
-            'inpatient': row[1] or 0,
-            'drug': row[2] or 0,
-            'examination': row[3] or 0,
-            'surgery': row[4] or 0,
-            'other': row[5] or 0
-        }
-        
+    result = get_financial_composition_data(start_date, end_date)
+    if not result:
+        return jsonify({'success': False, 'error': '所选时间范围没有收入分类数据'}), 404
+
     return jsonify({
         'success': True, 
         'data': result,
         'meta': {
             'start_date': start_date,
             'end_date': end_date,
-            'is_simulated': not row or all(x is None for x in row)
+            'source': 'revenue.revenue_type'
         }
     })
 
 # 添加新的统一财务分析API端点
+def _finance_dates():
+    """Resolve both endpoints' date range, rejecting partial and invalid input."""
+    start, end = request.args.get('start_date'), request.args.get('end_date')
+    if bool(start) != bool(end):
+        raise ValueError('请同时提供开始日期和结束日期')
+    if not start:
+        date_range = request.args.get('date_range', 'month')
+        if date_range not in {'today', 'yesterday', 'week', 'month', 'quarter', 'year'}:
+            raise ValueError('不支持该日期范围')
+        start, end = date_range_to_dates(date_range)
+    try:
+        parsed_start = datetime.strptime(start, '%Y-%m-%d').date()
+        parsed_end = datetime.strptime(end, '%Y-%m-%d').date()
+        if parsed_start.isoformat() != start or parsed_end.isoformat() != end or parsed_start > parsed_end:
+            raise ValueError
+    except ValueError:
+        raise ValueError('日期无效或开始日期晚于结束日期') from None
+    return start, end
+
+
+def _finance_totals(start, end, summary):
+    """Difference is available only when monthly profit data is comparable."""
+    totals = {'income': None, 'expense': None, 'balance': None, 'balance_rate': None}
+    for field in ('income', 'expense'):
+        values = [row['amount'] for row in summary if row['type'] == field]
+        if values and all(math.isfinite(v) for v in values) and math.isfinite(sum(values)):
+            totals[field] = sum(values)
+    try:
+        with get_db_connection() as conn:
+            evidence = query_metric(conn, 'profit', start, end, grain='month')
+        warnings = list(evidence['warnings'])
+        start_month = datetime.strptime(start, '%Y-%m-%d').year * 12 + datetime.strptime(start, '%Y-%m-%d').month
+        end_month = datetime.strptime(end, '%Y-%m-%d').year * 12 + datetime.strptime(end, '%Y-%m-%d').month
+        if evidence['total'] is None or len(evidence['rows']) != end_month - start_month + 1 or evidence['reconciliation']['status'] != 'passed':
+            warnings.append('收支月份缺失或存在无效日期，无法计算差额及比例。')
+            return totals, warnings
+        income, expense = totals['income'], totals['expense']
+        if income is None or expense is None:
+            return totals, warnings + ['收入或支出不可用，无法计算差额。']
+        if not math.isfinite(income) or not math.isfinite(expense) or not math.isclose(income - expense, evidence['total'], rel_tol=1e-9, abs_tol=1e-6):
+            return totals, warnings + ['收支汇总和指标结果未能核对一致。']
+        totals.update(income=income, expense=expense, balance=evidence['total'],
+                      balance_rate=evidence['total'] / income * 100 if income > 0 else None)
+        if income <= 0:
+            warnings.append('收入合计不为正，无法计算差额占收入比例。')
+        return totals, warnings
+    except MetricError as exc:
+        return totals, [str(exc)]
+
+
 @analytics_bp.route('/api/financial/analysis', methods=['GET'])
 @api_login_required
 @api_error_handler
@@ -962,15 +769,12 @@ def get_financial_analysis():
     统一的财务分析API端点，提供所有财务分析相关的数据
     支持GET方法并使用查询参数
     """
-    # 获取日期范围
+    try:
+        start_date, end_date = _finance_dates()
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
     date_range = request.args.get('date_range', 'month')
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-    
-    # 如果没有明确提供日期，根据date_range生成
-    if not start_date or not end_date:
-        start_date, end_date = date_range_to_dates(date_range)
-    
+
     current_app.logger.info(f"获取财务分析数据: {date_range}, {start_date} 至 {end_date}")
     
     try:
@@ -983,11 +787,14 @@ def get_financial_analysis():
         # 获取部门收入数据
         department_data = get_department_finance_data(start_date, end_date)
         
+        totals, warnings = _finance_totals(start_date, end_date, summary_data)
         # 构建响应
         return jsonify({
             'success': True,
             'data': {
                 'summary': summary_data,
+                'totals': totals,
+                'warnings': warnings,
                 'composition': composition_data,
                 'department': department_data
             },
@@ -998,340 +805,92 @@ def get_financial_analysis():
             }
         })
     
-    except Exception as e:
-        raise ApiError(f"获取财务分析数据出错: {str(e)}", 
-                      error_code=ErrorCode.INTERNAL_SERVER,
-                      http_status=500,
-                      details={"traceback": traceback.format_exc()})
+    except Exception:
+        current_app.logger.exception('获取财务分析数据失败')
+        raise ApiError('财务数据读取失败，请核对数据来源', error_code=ErrorCode.INTERNAL_SERVER, http_status=500)
 
 # 财务数据导出API
 @analytics_bp.route('/api/financial/export', methods=['GET'])
 @api_login_required
 @api_error_handler
 def export_financial_data():
-    """导出财务分析数据为Excel文件"""
-    # 获取日期范围
-    date_range = request.args.get('date_range', 'month')
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-    
-    # 如果没有明确提供日期，根据date_range生成
-    if not start_date or not end_date:
-        start_date, end_date = date_range_to_dates(date_range)
-    
+    """导出所选时间范围的财务分析数据为 CSV。"""
     try:
-        # 获取所有财务数据
-        summary_data = get_financial_summary_data(start_date, end_date)
-        composition_data = get_financial_composition_data(start_date, end_date)
-        department_data = get_department_finance_data(start_date, end_date)
-        
-        # 检查是否有导出服务
-        try:
-            from app.services.export_service import ExportService
-            export_service = ExportService()
-            
-            # 生成并返回Excel文件
-            excel_data = export_service.generate_financial_report(
-                summary_data, composition_data, department_data,
-                start_date, end_date
-            )
-            
-            # 设置响应头，使其作为Excel文件下载
-            filename = f"财务分析报告_{start_date}_至_{end_date}.xlsx"
-            response = make_response(excel_data)
-            response.headers['Content-Type'] = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-            response.headers['Content-Disposition'] = f'attachment; filename={filename}'
-            return response
-            
-        except ImportError:
-            # 如果没有导出服务，返回数据的CSV格式
-            import csv
-            import io
-            
-            output = io.StringIO()
-            writer = csv.writer(output)
-            
-            # 写入标题
-            writer.writerow(["财务分析数据", f"{start_date} 至 {end_date}"])
-            writer.writerow([])
-            
-            # 写入汇总数据
-            writer.writerow(["财务汇总数据"])
-            writer.writerow(["日期", "类型", "金额"])
-            for item in summary_data:
-                writer.writerow([item['date'], item['type'], item['amount']])
-            
-            writer.writerow([])
-            
-            # 写入收入构成数据
-            writer.writerow(["收入构成数据"])
-            for key, value in composition_data.items():
-                writer.writerow([key, value])
-            
-            # 返回CSV响应
-            response = make_response(output.getvalue())
-            response.headers['Content-Type'] = 'text/csv'
-            response.headers['Content-Disposition'] = f'attachment; filename=财务分析报告_{start_date}_至_{end_date}.csv'
-            return response
-            
-    except Exception as e:
-        raise ApiError(f"导出财务分析数据出错: {str(e)}", 
-                      error_code=ErrorCode.INTERNAL_SERVER,
-                      http_status=500)
+        start_date, end_date = _finance_dates()
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    try:
+        summary = get_financial_summary_data(start_date, end_date)
+        composition = get_financial_composition_data(start_date, end_date)
+        department = get_department_finance_data(start_date, end_date)
+        if not summary and not composition and not department['departments']:
+            return jsonify({'success': False, 'error': '所选期间没有可导出的财务数据'}), 404
+        totals, warnings = _finance_totals(start_date, end_date, summary)
+        import csv
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        def cell(value):
+            value = str(value)
+            return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+        writer.writerow(['财务分析数据', f'{start_date} 至 {end_date}'])
+        writer.writerow(['收支差额（非会计利润）', totals['balance'] if totals['balance'] is not None else '不可用'])
+        for warning in warnings:
+            writer.writerow(['提示', cell(warning)])
+        writer.writerow(['财务汇总数据'])
+        writer.writerow(['日期', '类型', '金额'])
+        for row in summary:
+            writer.writerow([cell(row['date']), cell(row['type']), row['amount']])
+        writer.writerow(['收入构成数据'])
+        for name, value in composition.items():
+            writer.writerow([cell(name), value])
+        writer.writerow(['科室财务数据'])
+        writer.writerow(['科室', '收入', '支出'])
+        for name, income, expense in zip(department['departments'], department['income'], department['expense']):
+            writer.writerow([cell(name), income, expense if expense is not None else ''])
+        for warning in department.get('warnings', []):
+            writer.writerow(['提示', cell(warning)])
+        content = io.BytesIO(output.getvalue().encode('utf-8-sig'))
+        return send_file(content, mimetype='text/csv', as_attachment=True,
+                         download_name=f'财务分析报告_{start_date}_至_{end_date}.csv')
+    except Exception:
+        current_app.logger.exception('导出财务分析数据失败')
+        return jsonify({'success': False, 'error': '导出失败，请核对财务数据'}), 500
 
-# 辅助函数 - 获取财务汇总数据
+# 财务数据使用真实记录。不存在、为空或不完整均不生成数值。
 def get_financial_summary_data(start_date, end_date):
-    """获取财务汇总数据"""
-    # 构建查询
-    query = """
-    SELECT date, type, amount
-    FROM finance_summary
-    WHERE date BETWEEN ? AND ?
-    ORDER BY date
-    """
-    
-    params = [start_date, end_date]
-    
-    # 执行查询
     with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # 检查表是否存在
-        cursor.execute("""
-            SELECT name FROM sqlite_master 
-            WHERE type='table' AND name='finance_summary'
-        """)
-        
-        if not cursor.fetchone():
-            # 表不存在，创建示例数据
-            create_sample_finance_data(cursor, conn, start_date, end_date)
-        
-        # 查询数据
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-    
-    # 格式化数据
-    result = []
-    for row in rows:
-        result.append({
-            'date': row[0],
-            'type': row[1],
-            'amount': row[2]
-        })
-    
-    return result
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('finance_summary',)).fetchone()
+        if not exists:
+            return []
+        rows = conn.execute("SELECT date, type, amount FROM finance_summary WHERE date(date) BETWEEN ? AND ? AND date(date) = substr(date, 1, 10) AND date(date) = date(date, '+0 days') ORDER BY date", (start_date, end_date)).fetchall()
+    if any(not isinstance(row[2], (int, float)) or not math.isfinite(row[2]) for row in rows):
+        raise ValueError('财务汇总存在缺失或非数值金额，无法计算')
+    return [{'date': row[0], 'type': row[1], 'amount': row[2]} for row in rows]
 
-# 辅助函数 - 获取收入构成数据
+
 def get_financial_composition_data(start_date, end_date):
-    """获取收入构成数据"""
-    # 构建查询
-    query = """
-    SELECT 
-        SUM(outpatient_income) as outpatient,
-        SUM(inpatient_income) as inpatient,
-        SUM(drug_income) as drug,
-        SUM(examination_income) as examination,
-        SUM(surgery_income) as surgery,
-        SUM(other_income) as other
-    FROM department_revenue
-    WHERE date BETWEEN ? AND ?
-    """
-    
-    params = [start_date, end_date]
-    
-    # 执行查询
+    # revenue_type 是同一笔收入的一种分类，避免将就诊类型与项目类别混合求和。
     with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-    
-    # 检查是否有数据
-    if not row or all(x is None for x in row):
-        # 如果没有数据，返回模拟数据
-        return {
-            'outpatient': 1200000,
-            'inpatient': 1800000,
-            'drug': 850000,
-            'examination': 650000,
-            'surgery': 750000,
-            'other': 350000
-        }
-    
-    # 格式化数据
-    return {
-        'outpatient': row[0] or 0,
-        'inpatient': row[1] or 0,
-        'drug': row[2] or 0,
-        'examination': row[3] or 0,
-        'surgery': row[4] or 0,
-        'other': row[5] or 0
-    }
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('revenue',)).fetchone()
+        if not exists:
+            return {}
+        invalid = conn.execute("SELECT COUNT(*) FROM revenue WHERE date BETWEEN ? AND ? AND (amount IS NULL OR typeof(amount) NOT IN ('integer', 'real'))", (start_date, end_date)).fetchone()[0]
+        if invalid:
+            raise ValueError('收入分类存在无效或缺失金额，无法统计')
+        rows = conn.execute("SELECT COALESCE(NULLIF(TRIM(revenue_type), ''), '未分类') AS type_name, SUM(amount) FROM revenue WHERE date BETWEEN ? AND ? GROUP BY type_name ORDER BY type_name", (start_date, end_date)).fetchall()
+    return {(row[0] if row[0] else '未分类'): row[1] for row in rows if row[1] is not None}
 
-# 辅助函数 - 获取部门财务数据
+
 def get_department_finance_data(start_date, end_date):
-    """获取各部门财务数据"""
-    # 构建查询
-    query = """
-    SELECT 
-        department,
-        SUM(outpatient_income + inpatient_income + drug_income + 
-            examination_income + surgery_income + other_income) as total_income,
-        SUM(personnel_expense + material_expense + equipment_expense + 
-            maintenance_expense + other_expense) as total_expense
-    FROM department_revenue
-    WHERE date BETWEEN ? AND ?
-    GROUP BY department
-    ORDER BY total_income DESC
-    LIMIT 10
-    """
-    
-    params = [start_date, end_date]
-    
-    # 执行查询
     with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # 检查表是否存在
-        cursor.execute("""
-            SELECT name FROM sqlite_master 
-            WHERE type='table' AND name='department_revenue'
-        """)
-        
-        if not cursor.fetchone():
-            # 表不存在，创建示例数据
-            create_sample_department_data(cursor, conn, start_date, end_date)
-        
-        # 查询数据
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-    
-    # 格式化数据
-    departments = []
-    income_data = []
-    expense_data = []
-    
-    for row in rows:
-        departments.append(row[0])
-        income_data.append(row[1])
-        expense_data.append(row[2])
-    
-    # 如果没有数据，返回模拟数据
-    if not departments:
-        departments = ['内科', '外科', '妇产科', '儿科', '眼科', '口腔科', '骨科', '神经科', '皮肤科', '肿瘤科']
-        import random
-        income_data = [random.randint(800000, 2500000) for _ in range(10)]
-        expense_data = [amount * random.uniform(0.6, 0.8) for amount in income_data]
-    
-    return {
-        'departments': departments,
-        'income': income_data,
-        'expense': expense_data
-    }
-
-# 辅助函数 - 创建示例财务数据
-def create_sample_finance_data(cursor, conn, start_date, end_date):
-    """创建示例财务数据"""
-    current_app.logger.info("创建finance_summary表并插入示例数据")
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS finance_summary (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            date TEXT NOT NULL,
-            type TEXT NOT NULL,
-            amount REAL NOT NULL
-        )
-    """)
-    
-    # 生成示例数据 - 最近12个月的收入和支出
-    import random
-    from datetime import datetime, timedelta
-    
-    end = datetime.strptime(end_date, '%Y-%m-%d') if end_date else datetime.now()
-    for i in range(12):
-        month_date = end - timedelta(days=30*i)
-        date_str = month_date.strftime('%Y-%m-%d')
-        
-        # 收入 - 基础值300万，波动±20%
-        income_base = 3000000
-        income = income_base * (0.8 + 0.4 * random.random())
-        
-        # 支出 - 收入的60-80%
-        expense = income * (0.6 + 0.2 * random.random())
-        
-        cursor.execute(
-            "INSERT INTO finance_summary (date, type, amount) VALUES (?, ?, ?)",
-            (date_str, "income", income)
-        )
-        cursor.execute(
-            "INSERT INTO finance_summary (date, type, amount) VALUES (?, ?, ?)",
-            (date_str, "expense", expense)
-        )
-    
-    conn.commit()
-
-# 辅助函数 - 创建示例部门数据
-def create_sample_department_data(cursor, conn, start_date, end_date):
-    """创建示例部门财务数据"""
-    current_app.logger.info("创建department_revenue表并插入示例数据")
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS department_revenue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            date TEXT NOT NULL,
-            department TEXT NOT NULL,
-            outpatient_income REAL DEFAULT 0,
-            inpatient_income REAL DEFAULT 0,
-            drug_income REAL DEFAULT 0,
-            examination_income REAL DEFAULT 0,
-            surgery_income REAL DEFAULT 0,
-            other_income REAL DEFAULT 0,
-            personnel_expense REAL DEFAULT 0,
-            material_expense REAL DEFAULT 0,
-            equipment_expense REAL DEFAULT 0,
-            maintenance_expense REAL DEFAULT 0,
-            other_expense REAL DEFAULT 0
-        )
-    """)
-    
-    # 生成示例数据
-    import random
-    from datetime import datetime, timedelta
-    
-    departments = ['内科', '外科', '妇产科', '儿科', '眼科', '口腔科', '骨科', '神经科', '皮肤科', '肿瘤科']
-    
-    end = datetime.strptime(end_date, '%Y-%m-%d') if end_date else datetime.now()
-    for i in range(12):
-        month_date = end - timedelta(days=30*i)
-        date_str = month_date.strftime('%Y-%m-%d')
-        
-        for dept in departments:
-            # 各项收入
-            outpatient = random.randint(200000, 600000)
-            inpatient = random.randint(300000, 900000)
-            drug = random.randint(100000, 400000)
-            examination = random.randint(80000, 300000)
-            surgery = random.randint(0, 400000) if dept in ['外科', '骨科', '妇产科', '眼科'] else random.randint(0, 50000)
-            other = random.randint(10000, 100000)
-            
-            # 各项支出
-            personnel = random.randint(200000, 500000)
-            material = random.randint(100000, 300000)
-            equipment = random.randint(50000, 200000)
-            maintenance = random.randint(10000, 100000)
-            other_exp = random.randint(10000, 100000)
-            
-            cursor.execute("""
-                INSERT INTO department_revenue (
-                    date, department, 
-                    outpatient_income, inpatient_income, drug_income, 
-                    examination_income, surgery_income, other_income,
-                    personnel_expense, material_expense, equipment_expense,
-                    maintenance_expense, other_expense
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                date_str, dept, 
-                outpatient, inpatient, drug, 
-                examination, surgery, other,
-                personnel, material, equipment,
-                maintenance, other_exp
-            ))
-    
-    conn.commit() 
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('department_revenue',)).fetchone()
+        if not exists:
+            return {'departments': [], 'income': [], 'expense': [], 'warnings': ['未找到科室收入数据']}
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(department_revenue)').fetchall()}
+        required = {'date', 'department', 'total_income'}
+        if not required.issubset(columns):
+            return {'departments': [], 'income': [], 'expense': [], 'warnings': ['科室收入字段不完整']}
+        expense_columns = ('personnel_expense', 'material_expense', 'equipment_expense', 'maintenance_expense', 'other_expense')
+        expense = 'SUM(' + ' + '.join(expense_columns) + ')' if set(expense_columns).issubset(columns) else 'NULL'
+        rows = conn.execute(f"SELECT department, SUM(total_income), {expense} FROM department_revenue WHERE date BETWEEN ? AND ? GROUP BY department ORDER BY SUM(total_income) DESC LIMIT 10", (start_date, end_date)).fetchall()
+    return {'departments': [row[0] for row in rows], 'income': [row[1] for row in rows], 'expense': [row[2] for row in rows], 'warnings': [] if set(expense_columns).issubset(columns) else ['缺少科室成本数据，无法计算科室支出和利润']}

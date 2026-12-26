@@ -1,0 +1,22 @@
+{
+  "bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js": "aa53d582f97eb594c2a5cc5824574707f9ba9837bce3046bfa5f3556860f4e04",
+  "bootstrap@5.3.0/dist/css/bootstrap.min.css": "7f1d37f0d90b6385354c2ac10e2bb91563c46bd7a266ed351222ebcac8496c2a",
+  "bootstrap@5.3.0/LICENSE": "3d0b0c88216e4752b9afd3d24e36faaf27873b5a45a61458bb3c83e794c26832",
+  "@fortawesome/fontawesome-free@6.4.0/css/all.min.css": "1edb1725a9ea8ca4dcf2f5508cee183218aa1685e47c1b23056717f754f58ebf",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-brands-400.woff2": "748332090c4b8e20f95d0ff59f0be20fa9c889359d3b36d4b886d73376054207",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-brands-400.ttf": "20c4a58bc9d1d69e935d06f1528923646a715be5e218665655cade8f5f1b8c00",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-regular-400.woff2": "8e7e5ea1b15f62ab14dbd41768e8fbcd21cc859a4ea5da812457ee714299fb35",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-regular-400.ttf": "528d022dce6725f8a0811fd91d8e6513445c81ef33353a5c3234eab932551abf",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-solid-900.woff2": "7152a6933ee3d690ec2af3d09da9d701723d16aa3410a6d80f28ff8866f3b880",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-solid-900.ttf": "67a65763c7f80903d81603bbeb9049fc2bf28508479b83ed011fe24c71fa950a",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-v4compatibility.woff2": "694a17c3d9d6c05f8aac63c544615552a4b220e9a4de863d87341a6bcfc1bc8d",
+  "@fortawesome/fontawesome-free@6.4.0/webfonts/fa-v4compatibility.ttf": "0515a423f828ce4e6accf92a2ea0b03d19d31cc86d9af0373291e1fd4db5f348",
+  "@fortawesome/fontawesome-free@6.4.0/LICENSE.txt": "0aa8f86525273b2efa4f40f4272a188e187704252170e979dc06879adf68d43c",
+  "jquery@3.6.0/dist/jquery.min.js": "ff1523fb7389539c84c65aba19260648793bb4f5e29329d2ee8804bc37a3fe6e",
+  "jquery@3.6.0/LICENSE.txt": "d4db9ebe6f29f5168eac45ad713f055623ac5d0dcd5ba92da23d650ae012020d",
+  "echarts@5.4.2/dist/echarts.min.js": "3d16c3a22fffe270406aaeec21fc72453dda9f0eed56e6b35080321e49356393",
+  "echarts@5.4.2/LICENSE": "634293835b43a6dd2094fa39182a3d9a6b9ca43b7fdb9ac354e8037af2a3093a",
+  "echarts@5.4.2/NOTICE": "3b15c5af186cf75638546f7f6e6c5df547c76b75c65cd0a5c1dbacf2e55dde6f",
+  "plotly.js-dist-min@3.0.1/plotly.min.js": "a32e817bb121e9e89016ce4cee85ee3f1c66f6a6c95c4b53a5f488f77756d7a4",
+  "plotly.js-dist-min@3.0.1/LICENSE": "8c45d9eaf50c2f72dd9c7ab9ef440788ba58a3538484b5c51c1f17d5128752e7"
+}
