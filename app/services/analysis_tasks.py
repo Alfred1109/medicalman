@@ -73,11 +73,19 @@ class AnalysisTasks:
                 current = self.store.get(owner, key)
                 return current['status'] != 'running' or current['attempt'] != row['attempt']
 
+            def guard():
+                # 在每次模型调用及每个工具前重新授权。停止或重试后旧执行不得再发起新动作。
+                if not _authorized(owner):
+                    raise ValueError('分析权限已变更，调查已终止。')
+                current = self.store.get(owner, key)
+                if current['status'] != 'running' or current['attempt'] != row['attempt']:
+                    raise Stopped
+
             try:
                 if not _authorized(owner):
                     raise ValueError('分析权限已变更，任务已终止。')
                 previous, memory = self.store.context(owner, key)
-                result = analyze(json.loads(row['payload']), owner, previous, memory, step, cancelled)
+                result = analyze(json.loads(row['payload']), owner, previous, memory, step, cancelled, guard)
                 if not _authorized(owner):
                     raise ValueError('分析权限已变更，结果未保存。')
                 self.store.advance(row, result['status'], steps, result)

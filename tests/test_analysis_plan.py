@@ -47,6 +47,12 @@ class AnalysisPlanTests(unittest.TestCase):
     def test_known_department_name_is_not_fuzzy_matched_to_another(self):
         plan = self.plan("分析康复内科近三个月门诊量", departments=("内科", "外科"))
         self.assertTrue(plan["clarification"])
+        for text in ("分析2026年11月神经外科收入", "调查本月神经外科的门诊量"):
+            with self.subTest(text=text):
+                self.assertTrue(self.plan(text, departments=("内科", "外科"))["clarification"])
+        for text in ("分析2026年11月外科收入", "今年内科门诊量"):
+            with self.subTest(text=text):
+                self.assertFalse(self.plan(text, departments=("内科", "外科"))["clarification"])
 
     def test_time_change_with_context_and_leap_year(self):
         plan = make_plan("2024年2月的门诊量", date(2024, 3, 20), None, self.departments)
@@ -199,6 +205,130 @@ class AnalysisPlanTests(unittest.TestCase):
                     self.assertTrue(plan['by_department'])
                 if '按月' in text:
                     self.assertEqual(plan['grain'], 'month')
+
+    def test_investigation_questions_keep_the_requested_scope_and_comparison(self):
+        cases = (
+            ('为什么本月医院收入下降了', '2026-12-01', '2026-12-26', None),
+            ('2026年11月全院收入环比下降的原因', '2026-11-01', '2026-11-30', 'mom'),
+            ('深入调查上个月收入变化', '2026-11-01', '2026-11-30', None),
+        )
+        for question, start, end, comparison in cases:
+            with self.subTest(question=question):
+                plan = self.plan(question)
+                self.assertEqual(plan['metrics'], ['revenue'])
+                self.assertEqual((plan['start'], plan['end']), (start, end))
+                self.assertEqual(plan['comparison'], comparison)
+                self.assertEqual(plan['departments'], [])
+                self.assertTrue(plan['investigate'])
+                self.assertFalse(plan['clarification'])
+
+    def test_investigation_followups_inherit_prior_metric_dates_and_department(self):
+        previous = self.plan('内科2026年10月收入同比')
+        for question in ('追查一下', '再深入分析一下', '为什么呢', '继续调查', '查一下原因'):
+            with self.subTest(question=question):
+                plan = self.plan(question, previous)
+                self.assertEqual(plan['metrics'], ['revenue'])
+                self.assertEqual(plan['departments'], ['内科'])
+                self.assertEqual((plan['start'], plan['end']), ('2026-10-01', '2026-10-31'))
+                self.assertEqual(plan['comparison'], 'yoy')
+                self.assertTrue(plan['investigate'])
+                self.assertFalse(plan['clarification'])
+        for question in ('追查一下', '再深入分析一下', '为什么呢'):
+            with self.subTest(without_previous=question):
+                self.assertTrue(self.plan(question)['clarification'])
+
+    def test_investigation_does_not_drop_unsupported_conditions(self):
+        for question in ('调查2026年11月医保收入下降的原因',
+                         '深入分析2026年11月神经外科收入变化',
+                         '调查2026年11月收入下降，不包括外科'):
+            with self.subTest(question=question):
+                self.assertTrue(self.plan(question)['clarification'])
+        previous = self.plan('内科2026年10月收入')
+        narrowed = self.plan('只看外科为什么下降', previous)
+        self.assertEqual(narrowed['metrics'], ['revenue'])
+        self.assertEqual(narrowed['departments'], ['外科'])
+        self.assertTrue(narrowed['investigate'])
+        self.assertFalse(narrowed['clarification'])
+
+    def test_investigation_scope_constraints_persist_into_followup(self):
+        for suffix in ('不要查各科室', '不按科室', '不要分科室', '禁止查看科室',
+                       '不拆分到科室', '只看全院', '仅看全院', '不需要分析科室', '不要涉及科室', '不要做科室分析'):
+            with self.subTest(suffix=suffix):
+                first = self.plan('为什么2026年11月收入下降，' + suffix)
+                self.assertFalse(first['allow_breakdown'])
+                self.assertFalse(first['by_department'])
+                self.assertFalse(first['ranking'])
+                self.assertFalse(first['clarification'])
+                follow = self.plan('为什么呢', first)
+                self.assertFalse(follow['allow_breakdown'])
+                self.assertFalse(follow['by_department'])
+                self.assertEqual(follow['metrics'], ['revenue'])
+                self.assertEqual((follow['start'], follow['end']), ('2026-11-01', '2026-11-30'))
+        for suffix in ('只查收入', '仅核对收入', '不看其他指标', '不要关联其他指标'):
+            with self.subTest(suffix=suffix):
+                first = self.plan('为什么2026年11月收入下降，' + suffix)
+                self.assertFalse(first['allow_related'])
+                self.assertFalse(first['clarification'])
+                follow = self.plan('再深入分析一下', first)
+                self.assertFalse(follow['allow_related'])
+                self.assertEqual(follow['metrics'], ['revenue'])
+        unrestricted = self.plan('2026年10月各科室门诊量', first)
+        self.assertTrue(unrestricted['allow_related'])
+        self.assertTrue(unrestricted['allow_breakdown'])
+        self.assertTrue(unrestricted['by_department'])
+        for question in ('为什么下降？', '那为什么下降？', '再查上个月', '再分析一下'):
+            follow = self.plan(question, first)
+            self.assertFalse(follow['allow_related'])
+            self.assertFalse(follow['clarification'])
+            self.assertEqual(follow['metrics'], ['revenue'])
+            if question != '再查上个月':
+                self.assertTrue(follow['investigate'])
+        check_only = self.plan('仅核对', unrestricted)
+        self.assertFalse(check_only['allow_related'])
+        self.assertEqual(check_only['metrics'], ['outpatient'])
+        self.assertEqual(check_only['start'], '2026-10-01')
+        for question in ('只查这个指标', '仅核对该指标'):
+            with self.subTest(question=question):
+                plan = self.plan(question, unrestricted)
+                self.assertEqual(plan['metrics'], ['outpatient'])
+                self.assertEqual(plan['start'], '2026-10-01')
+                self.assertFalse(plan['allow_related'])
+
+    def test_restrictions_survive_missing_date_clarification(self):
+        first = self.plan('只查收入，不要查各科室')
+        self.assertTrue(first['clarification'])
+        self.assertFalse(first['allow_related'])
+        self.assertFalse(first['allow_breakdown'])
+        follow = self.plan('2026年11月', first)
+        self.assertFalse(follow['clarification'])
+        self.assertEqual(follow['metrics'], ['revenue'])
+        self.assertFalse(follow['allow_related'])
+        self.assertFalse(follow['allow_breakdown'])
+
+    def test_named_negated_metric_is_not_silently_executed(self):
+        for question in ('2026年11月收入不要查门诊量', '2026年11月收入不要门诊量',
+                         '2026年11月不要查门诊量和收入'):
+            with self.subTest(question=question):
+                plan = self.plan(question)
+                self.assertTrue(plan['clarification'])
+                self.assertEqual(plan['metrics'], [])
+                self.assertFalse(plan['allow_related'])
+                self.assertNotIn('outpatient', self.plan('2026年10月', plan)['metrics'])
+        previous = self.plan('2026年11月收入')
+        forbidden = self.plan('不要查门诊量', previous)
+        self.assertTrue(forbidden['clarification'])
+        self.assertNotIn('outpatient', forbidden['metrics'])
+        self.assertFalse(forbidden['allow_related'])
+        forbidden_department = self.plan('不要查外科', previous)
+        self.assertTrue(forbidden_department['clarification'])
+        self.assertTrue(self.plan('2026年11月只看全院内科收入')['clarification'])
+
+    def test_interrogative_after_date_keeps_exact_department(self):
+        text = '2026年11月为什么内科收入下降'
+        plan = self.plan(text, departments=('内科', '外科'))
+        self.assertFalse(plan['clarification'])
+        self.assertEqual(plan['departments'], ['内科'])
+        self.assertTrue(self.plan(text.replace('内科', '神经外科'), departments=('内科', '外科'))['clarification'])
 
     def test_month_spellings_and_recent_months(self):
         for text, start, end in (("今年11月收入", '2026-11-01', '2026-11-30'),

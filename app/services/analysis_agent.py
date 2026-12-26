@@ -1,4 +1,4 @@
-"""医院运营分析。模型只提议工具，数据范围、核算和结论均由本地服务验证。"""
+"""医院运营分析。范围由用户确认，模型只选择受限工具，所有数值由本地服务核算。"""
 import json
 import os
 import re
@@ -10,6 +10,7 @@ from flask import current_app
 
 from .analysis_experts import AGENTS
 from .analysis_plan import make_plan
+from .analysis_react import check_premise, investigate
 from .analysis_sources import read_sources
 from .metrics import METRICS, MetricError
 from .safe_query import snapshot
@@ -84,12 +85,25 @@ def _finish(answer, status, plan=None, watch=False):
     return dict(answer, status=status, plan=plan, can_watch=watch)
 
 
-def analyze(payload, owner, previous, memory, step, cancelled):
+def _measure(conn, plan, answer, step):
+    facts = {}
+    for key in plan['metrics']:
+        try:
+            facts[key] = AGENTS[key].run(conn, key, plan, answer, step)
+        except MetricError as exc:
+            facts[key] = None
+            answer['missing'].append(METRICS[key]['label'])
+            answer['warnings'].append(str(exc))
+    return facts
+
+
+def analyze(payload, owner, previous, memory, step, cancelled, guard=None):
     query = payload['message']
     files = payload.get('attachments', [])
     knowledge = payload.get('knowledge_settings', {})
     answer = dict(values={}, missing=[], lines=[], tables=[], charts=[], warnings=[], citations=[])
     config = current_app.config
+    mode = payload.get('react_mode', 'auto')
     if config['DEMO_MODE']:
         answer['warnings'].append('演示环境。以下结果不可用作医院业务数据。')
     if files or knowledge.get('enabled'):
@@ -100,6 +114,8 @@ def analyze(payload, owner, previous, memory, step, cancelled):
         for field in ('tables', 'citations', 'warnings'):
             answer[field].extend(sources[field])
         if files and not re.search('业务库|院内数据|数据库', query):
+            if mode == 'deep':
+                answer['warnings'].append('仅处理所选资料。若要同时调查运营指标，请在问题中明确写出“业务库”。')
             return _finish(answer, 'completed' if sources['citations'] else 'no_data')
 
     step('核对指标、时间和科室范围')
@@ -128,7 +144,7 @@ def analyze(payload, owner, previous, memory, step, cancelled):
     if plan['clarification']:
         if knowledge.get('enabled') and not plan['metrics'] and not files:
             return _finish(answer, 'completed' if answer['citations'] else 'no_data')
-        if (not files and not knowledge.get('enabled') and config['ANALYSIS_MODEL_ENABLED'] is True
+        if (mode == 'auto' and not files and not knowledge.get('enabled') and config['ANALYSIS_MODEL_ENABLED'] is True
                 and plan['clarification'].startswith('请说明要分析的指标')):
             step('请求模型建议标准指标，等待确认')
             proposal = propose_metric(query)
@@ -152,13 +168,24 @@ def analyze(payload, owner, previous, memory, step, cancelled):
         answer['warnings'].append('查询包含今天或尚未结束的日期，已入库记录可能不完整。')
     if 'revenue' in plan['metrics'] and set(plan['metrics']) & {'profit', 'expenses'}:
         answer['warnings'].append('收入明细与财务汇总来自不同表，请分别核对，不能直接相减。')
-    with snapshot(config['DATABASE_PATH'], cancelled) as conn:
-        for key in plan['metrics']:
-            try:
-                AGENTS[key].run(conn, key, plan, answer, step)
-            except MetricError as exc:
-                answer['missing'].append(METRICS[key]['label'])
-                answer['warnings'].append(str(exc))
+    explore = not payload.get('_plan') and (mode == 'deep' or (mode == 'auto' and plan['investigate']))
+    if mode == 'off':
+        plan = dict(plan, investigate=False)
+    elif explore:
+        plan = dict(plan, investigate=True)
+    result = None
+    if explore and config['ANALYSIS_REACT_ENABLED']:
+        result = investigate(payload, owner, plan, answer, step, cancelled or (lambda: False),
+                             guard or (lambda: None), _measure)
+    elif explore and mode == 'deep':
+        answer['warnings'].append('本机模型调查未启用，已按固定流程核算。')
+    if result is None:
+        with snapshot(config['DATABASE_PATH'], cancelled) as conn:
+            facts = _measure(conn, plan, answer, step)
+        if explore:
+            check_premise(plan, facts, answer)
+    else:
+        answer = result
     step('复核结果、来源和缺失项')
     if answer['missing']:
         answer['lines'].append('以下项目无法完整核算，请检查数据和范围。' + '、'.join(answer['missing']))

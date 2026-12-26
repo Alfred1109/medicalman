@@ -213,11 +213,28 @@ def _find_metrics(text):
     return list(dict.fromkeys(key for _, key in sorted(hits)))
 
 
+def _direction(text, pending=None):
+    """仅保留用户明确提出的升降假设，开放式问题不预设方向。"""
+    if re.search(r"是否|有没有|升降|(?:不|未|没|没有)(?:下滑|下跌|下降|减少|降|上涨|上升|增|涨)", text):
+        return None
+    down = bool(re.search(r"下滑|下降|减少|降低|下跌", text))
+    up = bool(re.search(r"上涨|上升|增加|增长|提高", text))
+    if not down and not up:
+        return pending
+    return None if down == up else 'down' if down else 'up'
+
+
 def _is_followup(text, date_specified, explicit_metrics, selected):
     """只对明确的追问或纯粹补充日期保留上一轮条件。"""
-    if re.search(r"^(?:刚才|上次|上一|前面|上述|继续|仅看|只看|改为|改成|换成|调整为|再看|接着|同样|同期)", text):
+    if re.search(r"^(?:刚才|上次|上一|前面|上述|继续|仅看|只看|仅查|只查|仅核对|只核对|改为|改成|换成|调整为|再看|再查|接着|同样|同期)", text):
         return True
-    if re.fullmatch(r"(?:那)?(?:为什么|为何|原因|为什么下降了|为什么增长了|为什么上涨了|同比|环比|按科室看|按月看|按日看)[呢吗呀啊？?。！!]*", text):
+    if not date_specified and re.match(r"^(?:不要|不用|无需|不必|不再|不|禁止|不得|别)", text):
+        return True
+    if re.fullmatch(r"(?:请)?(?:只|仅)(?:进行)?(?:核对|检查|复核)(?:一下|数据)?[呢吗呀啊？?。！!]*", text):
+        return True
+    if re.fullmatch(r"(?:那|再|请)?(?:再|继续)?(?:深入)?(?:调查|分析|追查|查证|查一查|查下|查一下)(?:一下|下|看看|原因)?[呢吗呀啊？?。！!]*", text):
+        return True
+    if re.fullmatch(r"(?:那)?(?:(?:为什么|为何)(?:会)?(?:下降|降低|增长|上涨|上升|下跌|减少|增加|下滑)?(?:了)?|原因|同比|环比|按科室看|按月看|按日看)[呢吗呀啊？?。！!]*", text):
         return True
     if selected and re.fullmatch(r"(?:那)?(?:" + "|".join(re.escape(s) for s in selected) + r")(?:呢|吗|？|\?)*", text):
         return True
@@ -254,6 +271,13 @@ def _find_departments(text, departments):
     ):
         if match.group(1) not in available:
             unknown = True
+    # 时间放在科室之前时不能将“神经外科”误认为已知的“外科”。
+    for match in re.finditer(
+        r"(?:年\d{1,2}月|\d{4}-\d{1,2}(?:-\d{1,2})?|本月|上月|上个月|今年|去年)"
+        r"(?:的|全院|医院|为什么|为何|调查|分析)*([\u4e00-\u9fff]{1,12}?科)(?=的|收入|营收|门诊|患者|就诊|手术|和|与|、|$)", text
+    ):
+        if match.group(1) not in available:
+            unknown = True
     return list(dict.fromkeys(name for _, name in sorted(found))), unknown
 
 
@@ -271,8 +295,19 @@ def make_plan(query, today, previous=None, departments=()):
     previous = deepcopy(previous) if isinstance(previous, dict) else {}
     available = tuple(departments or ())
     metrics = _find_metrics(text)
-    explicit_metrics = list(metrics)
     selected, unknown_department = _find_departments(text, available)
+    # 先识别否定范围，避免“不要查门诊量”让门诊量进入主查询。
+    # 只在本分句识别限制，不把后面明确提出的需求误判为否定。
+    excluded = re.findall(
+        r"(?:不需要|不要|不用|不想|无需|不必|不再|禁止|不得|别|不(?=查|看|分析|统计|核对|比较|调查|涉及|关联|按|分|拆|细分))"
+        r"([^，,。；;！？?!]*)", text)
+    negated_department = any(name in clause for clause in excluded for name in selected)
+    negated_metric = any(_find_metrics(clause) for clause in excluded)
+    if negated_metric:
+        metrics = []
+    if negated_department:
+        selected = []
+    explicit_metrics = list(metrics)
     start, end, date_specified, date_error = _dates(text, today)
     followup = _is_followup(text, date_specified, explicit_metrics, selected)
     if previous.get("clarification") and explicit_metrics and not date_specified:
@@ -290,6 +325,14 @@ def make_plan(query, today, previous=None, departments=()):
             followup = True
     if not followup:
         previous = {}
+    # 同一限制用于必答项目、固定流程和模型可选动作。追问继续遵守原范围。
+    only = re.findall(r"(?:只|仅)(?:限)?(?:查询|查看|查|看|核对|分析|统计|调查|复核|检查)?([^，,。；;！？?!]*)", text)
+    only_hospital = any(clause.startswith("全院") for clause in only)
+    allow_breakdown = previous.get('allow_breakdown', True) and not (
+        only_hospital or negated_department or any("科室" in clause or "分科" in clause for clause in excluded))
+    allow_related = previous.get('allow_related', True) and not (
+        negated_metric or any(re.search(r"指标|数据|关联|补查|其他|其它|其余|别的", clause) for clause in excluded)
+        or any(not clause or _find_metrics(clause) or re.search(r"指标|数据", clause) for clause in only))
     unsupported = [label for pattern, label in _UNSUPPORTED if re.search(pattern, text)]
     remaining = text
     for key, phrases in _METRIC_WORDS:
@@ -306,18 +349,25 @@ def make_plan(query, today, previous=None, departments=()):
         unsupported.append("住院统计口径，请明确入院人次或平均住院日")
     clarification = ""
 
-    if unsupported:
+    if negated_metric:
+        clarification = "请重新说明需要查询的指标，当前问题包含被排除的指标。"
+    elif negated_department:
+        clarification = "暂不支持以排除科室指定范围，请直接说明需要查询的科室。"
+    elif unsupported:
         clarification = "暂不支持" + "、".join(dict.fromkeys(unsupported)) + "，请调整分析范围。"
     elif unknown_department:
         clarification = "未找到或无权访问所提科室，请确认科室名称。"
     elif date_error:
         clarification = date_error
+    elif previous.get("clarification", "").startswith("暂不支持以排除科室"):
+        if not selected and "全院" not in text:
+            clarification = previous["clarification"]
     elif previous.get("clarification", "").startswith("暂不支持"):
         clarification = previous["clarification"]
     elif previous.get("clarification", "").startswith("未找到或无权访问") and not selected:
         clarification = previous["clarification"]
 
-    if not metrics:
+    if not metrics and not negated_metric:
         metrics = [item for item in previous.get("metrics", []) if item in dict(_METRIC_WORDS)]
     if not metrics and not clarification:
         clarification = "请说明要分析的指标，例如门诊人次、收入或手术台次。"
@@ -335,7 +385,7 @@ def make_plan(query, today, previous=None, departments=()):
         if start.day != 1 or end.day != calendar.monthrange(end.year, end.month)[1]:
             clarification = "门诊目标完成率按完整自然月计算，请选择完整月份。"
 
-    if not selected and not unknown_department:
+    if not selected and not unknown_department and not negated_department:
         if re.search(r"全院|全部科室|所有科室", text):
             selected = []
         else:
@@ -374,9 +424,17 @@ def make_plan(query, today, previous=None, departments=()):
     by_department = bool(re.search(r"各科室|每个科室|按科室|分科室|科室对比|科室排名", text)) or len(selected) > 1 or ranking
     if previous and not selected and not ranking and not re.search(r"全院|全部科室|所有科室|各科室|每个科室|按科室|分科室|科室对比", text) and not _find_metrics(text):
         by_department = bool(previous.get("by_department"))
-    investigate = bool(re.search(r"为什么|为何|原因|驱动|归因|解释|影响因素", text))
+    if not allow_breakdown:
+        by_department = False
+        ranking = False
+        if (len(selected) > 1 or (selected and only_hospital)) and not clarification:
+            clarification = "所选多个科室与不拆分科室的要求冲突，请明确范围。"
+    investigate = bool(re.search(r"为什么|为何|原因|驱动|归因|解释|影响因素|深入(?:分析|调查|追查|研究)|再分析一下|追查|查证|调查", text))
+    prior_direction = None
     if pending and previous.get('investigate'):
         investigate = True
+        if not previous.get('metrics') or previous['metrics'] == metrics:
+            prior_direction = previous.get('direction')
     return {
         "metrics": metrics,
         "start": start.isoformat() if start else None,
@@ -386,6 +444,9 @@ def make_plan(query, today, previous=None, departments=()):
         "by_department": by_department,
         "comparison": comparison,
         "investigate": investigate,
+        "direction": _direction(text, prior_direction),
+        "allow_breakdown": allow_breakdown,
+        "allow_related": allow_related,
         "ranking": ranking,
         "clarification": clarification,
     }

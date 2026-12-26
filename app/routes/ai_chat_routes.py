@@ -71,6 +71,11 @@ def process_query():
         attachments = validate_uploads(root(), current_user.id, data.get('attachments', []))
         payload = dict(message=query.strip(), chat_id=chat, attachments=attachments,
                        knowledge_settings={'enabled': settings.get('enabled', False)})
+        mode = data.get('react_mode', 'auto')
+        if mode not in ('auto', 'deep', 'off'):
+            raise ValueError('请选择自动判断、深入调查或仅查数。')
+        if mode != 'auto':
+            payload['react_mode'] = mode
         result = tasks().submit(current_user.id, key, payload, data.get('background') is True)
         return jsonify(result), 202 if result['status'] in ACTIVE else 200
     except (ValueError, LookupError) as exc:

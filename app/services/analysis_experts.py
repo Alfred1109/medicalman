@@ -235,6 +235,8 @@ class DomainAgent:
 
     def investigate(self, conn, key, plan, baseline, answer, step):
         # 按科室复算变化额，只有两期都存在的同口径科室可以比较。
+        if not plan.get('allow_breakdown', True):
+            return
         if key in ('los', 'patients', 'outpatient_patients', 'performance', 'cmi'):
             answer['warnings'].append('该指标不能直接相加分解贡献，请核对各组样本量和分母。')
             return
@@ -261,14 +263,18 @@ class DomainAgent:
             return
         rows = [[d, prior[d], current[d], round(current[d] - prior[d], 4)] for d in sorted(current.keys() & prior.keys())]
         if rows:
-            rows.sort(key=lambda r: abs(r[-1]), reverse=True)
+            # 存在相反方向的抵消时，优先定位与净变化同向的科室。
+            net = round(math.fsum(row[-1] for row in rows), 4)
+            rows.sort(key=lambda r: (r[-1] * net > 0, abs(r[-1])), reverse=True)
             meta = METRICS[key]
             answer['tables'].append(dict(title=meta['label'] + '变动分解（' + meta['unit'] + '）',
                                          headers=['科室', '基期', '本期', '变动额'], rows=rows))
             if rows[0][-1]:
-                answer['lines'].append(f"可比科室中，{rows[0][0]}变动额绝对值最大，"
+                group = '与合计变化同向的科室' if net else '可比科室'
+                answer['lines'].append(f"{group}中，{rows[0][0]}变动额绝对值最大，"
                                        f"变动 {amount(rows[0][-1])}{meta['unit']}。")
         answer['warnings'].append('科室差异是核查线索，不能据此确定原因。')
+        return rows
 
     def run(self, conn, key, plan, answer, step):
         label = METRICS[key]['label']
@@ -303,6 +309,7 @@ class DomainAgent:
         answer['warnings'].extend(flags)
         if key == 'profit':
             answer['warnings'].append('此处使用收支差额，不能代替会计核定利润。')
+        observation = {'current': target['total'], 'prior': None, 'comparable': False}
         if plan['comparison'] or plan['investigate']:
             step('检查对照期数据与可比性')
             baseline = comparison_window(plan)
@@ -311,7 +318,7 @@ class DomainAgent:
             answer['warnings'].extend('对照期 · ' + w for w in other['warnings'])
             if other['total'] is None:
                 answer['missing'].append(label + '对照期')
-                return
+                return observation
             reference = _points(other, plan)
             answer['tables'].append(dict(title=f'{label}对照期', headers=['期间', '科室', f'{label}（{unit}）'],
                                          rows=[[p['period'], p['department'], p['value']] for p in reference]))
@@ -344,8 +351,10 @@ class DomainAgent:
                                        f"{amount(other['total'])}{unit} 相比，{_change(target['total'], other['total'], key)}。")
                 if other['total'] > 0 and abs(target['total'] / other['total'] - 1) >= .2 - 1e-12:
                     answer['warnings'].append(f'变化提醒 · {label}相对变化幅度达到 20%，请核对数据完整性。')
-            if plan['investigate'] and safe and not multi_month_mom:
+            observation.update(prior=other['total'], comparable=safe and not multi_month_mom)
+            if plan['investigate'] and observation['comparable'] and not plan.get('_defer'):
                 self.investigate(conn, key, plan, baseline, answer, step)
+        return observation
 
 
 class FinanceAgent(DomainAgent):
@@ -356,6 +365,8 @@ class FinanceAgent(DomainAgent):
         if key == 'revenue':
             return super().investigate(conn, key, plan, baseline, answer, step)
         if key == 'profit':
+            if not plan.get('allow_related', True):
+                return
             step('从同一财务汇总表拆分收入与支出')
             rows = []
             for start, end in (baseline, (plan['start'], plan['end'])):
@@ -370,6 +381,7 @@ class FinanceAgent(DomainAgent):
             answer['lines'].append(f"财务汇总表收入变动 {amount(rows[1][1] - rows[0][1])} 元，"
                                    f"支出变动 {amount(rows[1][2] - rows[0][2])} 元。")
         answer['warnings'].append('财务表未提供费用明细，需进一步核对成本项目和结算进度。')
+        return rows if key == 'profit' else None
 
 
 class InsuranceAgent(DomainAgent):
@@ -377,12 +389,14 @@ class InsuranceAgent(DomainAgent):
     keys = {'drg_cases', 'drg_cost', 'cmi'}
 
     def run(self, conn, key, plan, answer, step):
-        super().run(conn, key, plan, answer, step)
+        observation = super().run(conn, key, plan, answer, step)
         answer['warnings'].append('病组记录不代表已结算，未据此推算医保支付额或盈亏。')
-        if key == 'drg_cost' and plan['investigate'] and key in answer['values']:
+        if (key == 'drg_cost' and plan['investigate'] and not plan.get('_defer')
+                and plan.get('allow_related', True) and key in answer['values']):
             for other in ('drg_cases', 'cmi'):
                 if other not in plan['metrics']:
                     super().run(conn, other, plan, answer, step)
+        return observation
 
 
 class PerformanceAgent(DomainAgent):
@@ -390,9 +404,10 @@ class PerformanceAgent(DomainAgent):
     keys = {'performance'}
 
     def run(self, conn, key, plan, answer, step):
-        super().run(conn, key, plan, answer, step)
+        observation = super().run(conn, key, plan, answer, step)
         if key in answer['values']:
             answer['warnings'].append('工作量目标达成情况不等同于综合绩效。')
+        return observation
 
 
 AGENTS = {key: expert for expert in (DomainAgent(), FinanceAgent(), InsuranceAgent(), PerformanceAgent())

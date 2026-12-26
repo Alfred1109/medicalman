@@ -44,6 +44,16 @@ class AnalysisExpertsTests(unittest.TestCase):
     def paired(self):
         return next(table['rows'] for table in self.answer['tables'] if table['title'] == '收入逐期对照')
 
+    def test_net_decline_does_not_focus_on_offsetting_increase(self):
+        self.data(('2026-10-01', '内科', 800), ('2026-10-01', '外科', 500), ('2026-10-01', '眼科', 100),
+                  ('2026-11-01', '内科', 400), ('2026-11-01', '外科', 200), ('2026-11-01', '眼科', 600))
+        result = self.run_analysis(start='2026-11-01', end='2026-11-30', grain='total',
+                                   investigate=True, comparison='mom')
+        rows = next(t['rows'] for t in result['tables'] if '变动分解' in t['title'])
+        self.assertEqual(rows[0], ['内科', 800, 400, -400])
+        self.assertEqual(sum(row[-1] for row in rows), -200)
+        self.assertIn('同向的科室中，内科', ''.join(result['lines']))
+
     def test_multi_month_mom_pairs_each_month_and_same_elapsed_partial_month(self):
         self.data(('2026-09-10', '内科', 100), ('2026-10-10', '内科', 150),
                   ('2026-11-10', '内科', 200), ('2026-11-30', '内科', 800),

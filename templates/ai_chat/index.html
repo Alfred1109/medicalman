@@ -40,6 +40,15 @@
     <form id="chat-form">
       <label class="analysis-input-label" for="chat-input">输入分析问题</label>
       <textarea id="chat-input" rows="3" maxlength="8000" placeholder="例如，分析内科和外科近三个月的门诊量变化" required></textarea>
+      <div class="analysis-mode">
+        <label for="react-mode">分析方式</label>
+        <select id="react-mode" aria-describedby="react-mode-help">
+          <option value="auto">自动判断</option>
+          <option value="deep" {% if not config.ANALYSIS_REACT_ENABLED %}disabled{% endif %}>深入调查{% if not config.ANALYSIS_REACT_ENABLED %}（尚未启用）{% endif %}</option>
+          <option value="off">仅查数</option>
+        </select>
+        <p id="react-mode-help">{% if config.ANALYSIS_REACT_ENABLED %}自动判断时，问原因会启动本机调查。模型接收问题和核算摘要，不读取附件。{% else %}本机调查尚未启用。{% endif %}{% if config.ANALYSIS_MODEL_ENABLED and not config.ANALYSIS_OLLAMA_MODEL %}自动判断时，无法识别指标的问题可能发送给外部模型。{% endif %}仅查数不调用模型。</p>
+      </div>
       <div class="analysis-compose-actions">
         <div class="analysis-context-actions">
           <label class="analysis-button file-picker" for="file-input">添加文件</label>

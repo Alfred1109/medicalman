@@ -10,6 +10,7 @@
   if (loader) loader.style.display = 'none';
   const messages = $('#chat-messages');
   const input = $('#chat-input');
+  const reactMode = $('#react-mode');
   const send = $('#send-button');
   const cancel = $('#cancel-button');
   const status = $('#form-status');
@@ -82,6 +83,7 @@
     const busy = sending || Boolean(activeRun) || uploading;
     send.disabled = busy;
     input.disabled = busy;
+    reactMode.disabled = busy;
     cancel.hidden = !activeRun;
     cancel.disabled = !activeRun;
     $('#knowledge-enabled').disabled = busy;
@@ -192,6 +194,11 @@
     const heading = node('div', 'analysis-message-heading');
     const label = run.status === 'no_data' && Object.keys(run.values || {}).length ? '部分结果' : labels[run.status];
     heading.append(node('strong', '', '分析助手'), node('span', `analysis-status ${run.status || ''}`, label || '状态未知'));
+    if (run.react?.mode === 'model') {
+      heading.appendChild(node('span', '', `本机调查 · ${run.react.rounds} 轮决策`));
+    } else if (run.react?.mode === 'fallback') {
+      heading.appendChild(node('span', '', '固定流程核算'));
+    }
     const content = node('div', 'analysis-message-content');
     const mainText = run.answer || run.message || (run.status === 'queued' ? '任务已提交，正在等待处理。' : run.status === 'running' ? '正在分析，请稍候。' : '暂无结果。');
     content.appendChild(node('p', 'analysis-message-text', mainText));
@@ -200,11 +207,24 @@
     (Array.isArray(run.charts) ? run.charts : []).forEach((chart) => addChart(content, chart));
     const tables = Array.isArray(run.tables) ? run.tables : [];
     const citations = Array.isArray(run.citations) ? run.citations : [];
-    if (tables.length || citations.length || (Array.isArray(run.steps) && run.steps.length && !runningStatuses.has(run.status))) {
+    const trace = Array.isArray(run.react?.trace) ? run.react.trace.filter(item => item && typeof item === 'object') : [];
+    if (tables.length || citations.length || trace.length || run.react?.reason || (Array.isArray(run.steps) && run.steps.length && !runningStatuses.has(run.status))) {
       const details = node('details', 'analysis-evidence');
       details.appendChild(node('summary', '', '查看分析依据'));
+      if (trace.length) {
+        const list = node('ol', 'analysis-trace');
+        trace.forEach((item) => {
+          const entry = node('li');
+          entry.appendChild(node('strong', '', item.label || '核查'));
+          if (item.observation) entry.appendChild(node('p', '', item.observation));
+          list.appendChild(entry);
+        });
+        details.appendChild(list);
+      } else {
+        addList(details, 'analysis-steps', run.steps);
+      }
+      if (run.react?.reason) details.appendChild(node('p', 'analysis-form-status', run.react.reason));
       addList(details, 'analysis-citations', citations);
-      addList(details, 'analysis-steps', run.steps);
       tables.forEach((table) => addTable(details, table));
       content.appendChild(details);
     }
@@ -275,7 +295,7 @@
     event.preventDefault();
     const query = input.value.trim();
     if (!query || sending || uploading || activeRun) return;
-    const payload = {message:query, background:true, attachments:uploads.map((file) => file.id), knowledge_settings:{enabled:$('#knowledge-enabled').checked}};
+    const payload = {message:query, background:true, attachments:uploads.map((file) => file.id), knowledge_settings:{enabled:$('#knowledge-enabled').checked}, react_mode:reactMode.value};
     if (chatId) payload.chat_id = chatId;
     const signature = JSON.stringify(payload);
     if (!pendingSubmission || pendingSubmission.signature !== signature) pendingSubmission = {signature, id:randomId()};

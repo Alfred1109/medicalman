@@ -1,5 +1,6 @@
 """数据库读边界。只读连接、已知业务列和有限的分析操作。"""
 from contextlib import contextmanager
+from os.path import samestat
 from pathlib import Path
 import sqlite3
 import time
@@ -8,21 +9,58 @@ from flask import current_app
 
 
 @contextmanager
-def snapshot(path, cancelled=None, timeout=15):
-    """同一次调查及其对照查询使用同一个 SQLite 读快照。"""
+def _reader(path):
     uri = Path(path).resolve().as_uri() + '?mode=ro'
     conn = sqlite3.connect(uri, uri=True, timeout=3)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only = ON')
         conn.execute('PRAGMA trusted_schema = OFF')
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def snapshot(path, cancelled=None, timeout=15):
+    """同一次调查及其对照查询使用同一个 SQLite 读快照。"""
+    with _reader(path) as conn:
         conn.execute('BEGIN')
         deadline = time.monotonic() + timeout
         conn.set_progress_handler(lambda: time.monotonic() > deadline or
                                   bool(cancelled and cancelled()), 20000)
         yield conn
-    finally:
-        conn.close()
+
+
+class SourceChanged(Exception):
+    """多轮调查期间发生别的连接提交，不能拼接两版数据。"""
+
+
+@contextmanager
+def investigation_reads(path, cancelled, deadline):
+    """同一连接上的短快照。模型等待期间释放 SQLite 读锁，下一轮核对版本。"""
+    with _reader(path) as conn:
+        version = None
+        identity = Path(path).stat()
+
+        @contextmanager
+        def read():
+            nonlocal version
+            conn.execute('BEGIN')
+            try:
+                conn.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()
+                current = conn.execute('PRAGMA data_version').fetchone()[0]
+                if not samestat(identity, Path(path).stat()) or (version is not None and version != current):
+                    raise SourceChanged
+                version = current
+                limit = min(deadline, time.monotonic() + 15)
+                conn.set_progress_handler(lambda: time.monotonic() >= limit or
+                                          bool(cancelled and cancelled()), 20000)
+                yield conn
+            finally:
+                conn.set_progress_handler(None, 0)
+                conn.rollback()
+        yield read
 
 
 def analysis_connection():

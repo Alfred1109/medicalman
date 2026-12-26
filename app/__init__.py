@@ -77,10 +77,17 @@ def create_app(config_name=None, overrides=None):
     
     app.config.update(DEMO_MODE=False, ANALYSIS_ROLES=['admin', 'analyst'],
                       ANALYSIS_MODEL_ENABLED=False, ANALYSIS_WORKERS=2,
+                      ANALYSIS_REACT_ENABLED=not app.testing, ANALYSIS_REACT_MODEL=None,
+                      ANALYSIS_REACT_ROUNDS=6, ANALYSIS_REACT_SECONDS=90,
                       ANALYSIS_TODAY=None, ANALYSIS_WATCH_INTERVAL=3600)
     app.config.from_prefixed_env()
     if overrides:
         app.config.update(overrides)
+    if type(app.config['ANALYSIS_REACT_ENABLED']) is not bool:
+        raise ValueError('ANALYSIS_REACT_ENABLED 请使用 true 或 false。')
+    for name, upper in (('ANALYSIS_REACT_ROUNDS', 10), ('ANALYSIS_REACT_SECONDS', 120)):
+        if type(app.config[name]) is not int or not 1 <= app.config[name] <= upper:
+            raise ValueError(f'{name} 必须为 1 至 {upper} 的整数。')
     if hasattr(config_class, 'init_app'):
         config_class.init_app(app)
 

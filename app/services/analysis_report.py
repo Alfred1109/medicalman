@@ -42,6 +42,7 @@ p { margin: 2mm 0; white-space: pre-wrap; }
 .meta, .note { color: #586d66; font-size: 9pt; }
 .run { margin: 0 0 9mm; padding: 0 0 7mm; border-bottom: 1px solid #d6e1dd; }
 .run-head { break-after: avoid; }
+.investigation, .sources { break-inside: avoid; }
 .status { display: inline-block; color: #355c50; padding: 1mm 2mm; background: #e8f1ed; border-radius: 2mm; font-size: 9pt; }
 .question { font-weight: 600; padding: 3mm 4mm; border-left: 2px solid #4e8a78; background: #f1f6f3; }
 .warning { border-left: 2px solid #bb8745; padding: 2mm 4mm; background: #fdf7ed; margin: 3mm 0; }
@@ -208,10 +209,15 @@ def render_html(runs):
         parts.append('<h3>分析结果</h3><p>' + _text(answer) + '</p>')
         if run.get('warnings'):
             parts.append('<div class="warning"><strong>注意事项</strong>' + _items(run['warnings']) + '</div>')
-        if run.get('citations'):
-            parts.append('<h3>数据来源与依据</h3>' + _items(run['citations']))
-        if run.get('steps'):
+        investigation = run.get('react') or {}
+        if investigation.get('trace'):
+            parts.append('<div class="investigation"><h3>调查记录</h3>')
+            parts.append(_items([f"{item['label']} · {item['observation']}" for item in investigation['trace']]))
+            parts.append('<p class="note">' + _text(investigation.get('reason')) + '</p></div>')
+        elif run.get('steps'):
             parts.append('<h3>分析过程</h3>' + _items(run['steps']))
+        if run.get('citations'):
+            parts.append('<div class="sources"><h3>数据来源与依据</h3>' + _items(run['citations']) + '</div>')
         for i, table in enumerate(run.get('tables') or [], 1):
             if isinstance(table, dict):
                 parts.append(_table(table, i))
