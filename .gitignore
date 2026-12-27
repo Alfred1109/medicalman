@@ -1,5 +1,11 @@
 # Python
 __pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 *.py[cod]
 *$py.class
 *.so
@@ -33,7 +39,17 @@ ENV/
 
 # Database
 *.db
+*.sqlite
 *.sqlite3
+*.db-journal
+*.sqlite-journal
+*.sqlite3-journal
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Logs
 *.log
@@ -44,6 +60,7 @@ instance/flask_session/
 # Local development settings
 .env
 .env.local
+.env.*.local
 
 # Uploads
 static/uploads/
