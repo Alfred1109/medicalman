@@ -130,6 +130,12 @@
                     <div class="list-group-item list-group-item-action sidebar-heading">
                         <i class="fas fa-chart-line me-2"></i>数据分析
                     </div>
+                    <a href="{{ url_for('analytics.metric_center') }}" class="list-group-item list-group-item-action ps-4 {% if request.endpoint == 'analytics.metric_center' %}active{% endif %}"{% if request.endpoint == 'analytics.metric_center' %} aria-current="page"{% endif %}>
+                        <i class="fas fa-book-open me-2" aria-hidden="true"></i>指标中心
+                    </a>
+                    <a href="{{ url_for('intake.index', source='revenue') }}" class="list-group-item list-group-item-action ps-4 {% if request.blueprint == 'intake' %}active{% endif %}"{% if request.blueprint == 'intake' %} aria-current="page"{% endif %}>
+                        <i class="fas fa-file-import me-2" aria-hidden="true"></i>数据接入
+                    </a>
                     <a href="{{ url_for('analytics.outpatient_analysis') }}" class="list-group-item list-group-item-action ps-4 {% if request.endpoint == 'analytics.outpatient_analysis' %}active{% endif %}">
                         <i class="fas fa-stethoscope me-2"></i>门诊分析
                     </a>

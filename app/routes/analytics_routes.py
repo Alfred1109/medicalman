@@ -2,18 +2,20 @@
 数据分析路由模块
 提供数据分析和可视化API
 """
+from contextlib import nullcontext
 from flask import Blueprint, request, jsonify, render_template, current_app, Response, make_response, send_file
 import json
 import pandas as pd
 import traceback
 import time
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from dateutil.relativedelta import relativedelta
 import math
 import logging
 import io
 import os
+import sqlite3
 import tempfile
 import matplotlib
 matplotlib.use('Agg')
@@ -26,8 +28,14 @@ from app.utils.data_analysis import DataAnalyzer, DataVisualizer, generate_plotl
 from app.routes.auth_routes import login_required, api_login_required
 from app.services.safe_query import analysis_connection as get_db_connection
 from app.services.safe_query import read_query
-from app.services.metrics import query_metric, MetricError
-from app.services.analysis_experts import comparable_months
+from app.services.metrics import (MetricError, _date, _valid_date, complete_value, metric_catalog,
+                                  periods_in_range, query_metric, require_closed_months)
+from app.services.finance_data import revenue_composition, department_finance
+from app.services.metric_quality import inspect_metric
+from app.services.analysis_agent import today
+from app.services.intake_schema import SOURCES, metric_sources
+from app.services.intake import latest
+from app.services.analysis_experts import amount, comparable_months, scope_warning
 from app.services.topic_summary import topic_page
 # 导入API错误处理装饰器
 from app.utils.error_handler import api_error_handler, ApiError, ErrorCode
@@ -240,6 +248,43 @@ def generate_dashboard():
 def analytics_index():
     return render_template('analysis/analytics-dashboard.html')
 
+@analytics_bp.get('/metrics')
+@login_required
+def metric_center():
+    """单项、只读、按需核查。打开目录不扫描业务表。"""
+    catalog = metric_catalog()
+    current = today()
+    first = current.replace(day=1)
+    form = request.args
+    key = form.get('metric', 'outpatient')
+    start = form.get('start_date', (first - relativedelta(months=3)).isoformat())
+    end = form.get('end_date', (first - timedelta(days=1)).isoformat())
+    error, result, status = None, None, 200
+    updates = {}
+    if key not in catalog:
+        key, error, status = 'outpatient', '未找到该指标。请从目录重新选择，已停止核查。', 400
+    elif form.get('inspect') == '1':
+        try:
+            if _date(start) > _date(end):
+                raise MetricError('开始日期不能晚于结束日期，请修改后重新核查。')
+            if _date(end) > current:
+                raise MetricError('结束日期不能晚于今天，请调整核查范围。')
+            with get_db_connection() as conn:
+                result = inspect_metric(conn, key, start, end, current.isoformat())
+                updates = {source: latest(conn, source) for source in metric_sources(key)}
+        except MetricError as exc:
+            error, status = str(exc), 400
+        except (OSError, sqlite3.Error):
+            error, status = '暂时无法读取业务数据。请核对来源后重新核查。', 503
+    response = make_response(render_template(
+        'analysis/metric-center.html', catalog=catalog, selected=key, metric=catalog[key],
+        sources={s: SOURCES[s] for s in metric_sources(key)}, updates=updates,
+        start=start, end=end, current=current.isoformat(), result=result, error=error, amount=amount,
+    ), status)
+    response.cache_control.no_store = True
+    return response
+
+
 @analytics_bp.route('/outpatient')
 @login_required
 def outpatient_analysis():
@@ -259,22 +304,49 @@ def get_outpatient_trends():
             return jsonify({'success': False, 'error': '目前只支持按科室分组'}), 400
         with get_db_connection() as conn:
             result = query_metric(conn, 'outpatient', data.get('start_date'), data.get('end_date'),
-                                  departments=[department] if department else (), grain='month', by_department=group == '科室')
+                                  departments=[department] if department else (), grain='month',
+                                  by_department=group == '科室', check_scope=True)
         rows = result['rows']
         if not rows:
             return jsonify({'success': False, 'error': '所选范围没有门诊记录', 'warnings': result['warnings']}), 404
         df = pd.DataFrame([{'日期': item['period'] + '-01', '数量': item['value'], '科室': item['department']} for item in rows])
         window = (result['start'], result['end'])
-        today = current_app.config.get('ANALYSIS_TODAY') or datetime.now().date().isoformat()
+        as_of = today().isoformat()
+        # 分组查询的全院小计也必须检查科室覆盖，单个科室仍可比较其相邻完整月份。
+        aggregate = result
+        if group and not department:
+            members = {}
+            for row in rows:
+                members.setdefault(row['period'], []).append(row['department'])
+            aggregate = dict(result, by_department=False, scope_members=members)
+        invalid_months = {r['period'] for r in rows if not complete_value(r)}
+
         def comparable(previous, current):
-            return current < today[:7] and comparable_months(previous, current, window)
+            return (current < as_of[:7] and previous not in invalid_months and current not in invalid_months
+                    and comparable_months(previous, current, window))
+
+        def comparable_overall(previous, current):
+            if (not comparable(previous, current) or
+                    date.fromisoformat(previous + '-01') + relativedelta(months=1) != date.fromisoformat(current + '-01')):
+                return False
+            warning = scope_warning(aggregate, previous, current)
+            if warning:
+                result['warnings'].append(f'{previous} 至 {current} 不计算全院环比。{warning}')
+            return not warning
+
         analysis_result = DataAnalyzer.analyze_outpatient_trends(
             df, '日期', '数量', '科室' if group == '科室' else None,
-            comparable=comparable, last_month=window[1][:7])
-        if (window[1] >= today or window[0][-2:] != '01'
+            comparable=comparable_overall, group_comparable=comparable, last_month=window[1][:7])
+        result.pop('scope_members', None)
+        if (window[1] >= as_of or window[0][-2:] != '01'
                 or not pd.Timestamp(window[1]).is_month_end):
             result['warnings'].append('选取范围包含未结束或不足整月的期间，起止日期不可比时不计算环比。')
-        fig = DataVisualizer.create_outpatient_trend_chart(df, x='日期', y='数量', color='科室' if group == '科室' else None, title='门诊量趋势分析')
+        periods = periods_in_range(date.fromisoformat(window[0]), date.fromisoformat(window[1]), 'month')
+        indexed = {row['年月']: row for row in analysis_result['月度数据']}
+        analysis_result['月度数据'] = [indexed.get(p, {'年月': p, '数量': None, '增长率': None}) for p in periods]
+        fig = DataVisualizer.create_outpatient_trend_chart(
+            df, x='日期', y='数量', color='科室' if group == '科室' else None,
+            title='门诊量趋势分析', periods=periods)
         return jsonify({'success': True, 'analysis': analysis_result, 'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': result})
     except MetricError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
@@ -297,6 +369,7 @@ def get_completion_rate():
         import calendar
         start = f'{year:04d}-{month:02d}-01'
         end = f'{year:04d}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}'
+        require_closed_months(start, end, today())
         with get_db_connection() as conn:
             evidence = query_metric(conn, 'performance', start, end, grain='month')
         df = pd.DataFrame([{'科室': row['department'], '专科': row['specialty'],
@@ -331,10 +404,18 @@ def get_department_comparison():
             result = query_metric(conn, 'outpatient', data.get('start_date'), data.get('end_date'), grain='total', by_department=True)
         if not result['rows']:
             return jsonify({'success': False, 'error': '所选范围没有门诊记录', 'warnings': result['warnings']}), 404
-        df = pd.DataFrame([{'科室': row['department'], '数量': row['value']} for row in result['rows']])
-        fig = DataVisualizer.create_department_comparison_chart(df, department_column='科室', value_column='数量', title='科室门诊量对比')
-        summary = df.sort_values(by='数量', ascending=False).to_dict('records')
-        return jsonify({'success': True, 'summary_data': summary, 'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': result})
+        summary, partial = [], []
+        for row in result['rows']:
+            name = row['department']
+            identified = isinstance(name, str) and name.strip()
+            target = summary if complete_value(row) and identified else partial
+            target.append({'科室': name if identified else '未标注', '数量': row['value']})
+        if partial:
+            result['warnings'].append('月份覆盖不完整或科室未标注的记录单列，不参与排序。')
+        summary.sort(key=lambda item: item['数量'], reverse=True)
+        fig = DataVisualizer.create_department_comparison_chart(pd.DataFrame(summary)) if summary else None
+        return jsonify({'success': True, 'summary_data': summary, 'partial_data': partial,
+                        'chart_data': json.loads(fig.to_json()) if fig else None, 'evidence': result})
     except MetricError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
     except Exception:
@@ -407,7 +488,7 @@ def get_department_workload():
         SELECT date, department, outpatient_count, inpatient_count, 
                surgery_count, emergency_count, consultation_count, total_count
         FROM department_workload
-        WHERE date BETWEEN ? AND ?
+        WHERE date(date) BETWEEN ? AND ? AND """ + _valid_date('date') + """
         """
         
         params = [start_date, end_date]
@@ -465,7 +546,7 @@ def get_department_efficiency():
         SELECT date, department, avg_treatment_time, avg_waiting_time, 
                bed_turnover_rate, bed_occupancy_rate, avg_los, readmission_rate
         FROM department_efficiency
-        WHERE date BETWEEN ? AND ?
+        WHERE date(date) BETWEEN ? AND ? AND """ + _valid_date('date') + """
         """
         
         params = [start_date, end_date]
@@ -584,7 +665,7 @@ def get_department_revenue():
                drug_income, material_income, examination_income, 
                surgery_income, other_income, total_income
         FROM department_revenue
-        WHERE date BETWEEN ? AND ?
+        WHERE date(date) BETWEEN ? AND ? AND """ + _valid_date('date') + """
         """
         
         params = [start_date, end_date]
@@ -660,57 +741,47 @@ def get_department_list():
 @api_error_handler
 def get_finance_summary():
     """获取财务汇总数据"""
-    data = request.get_json() or {}
-    start_date = data.get('start_date')
-    end_date = data.get('end_date')
-    
-    if not start_date or not end_date:
-        raise ApiError("必须提供开始和结束日期", 
-                      error_code=ErrorCode.API_INVALID_PARAMS,
-                      http_status=400)
-    
-    result = get_financial_summary_data(start_date, end_date)
-    if not result:
-        return jsonify({'success': False, 'error': '所选时间范围没有财务汇总数据'}), 404
+    return _finance_section('summary')
 
-    return jsonify({
-        'success': True, 
-        'data': result,
-        'meta': {
-            'start_date': start_date,
-            'end_date': end_date
-        }
-    })
-    
+
 @analytics_bp.route('/api/finance/composition', methods=['POST'])
 @api_login_required
 @api_error_handler
 def get_finance_composition():
     """获取收入构成数据"""
-    data = request.get_json() or {}
-    start_date = data.get('start_date')
-    end_date = data.get('end_date')
-    
-    if not start_date or not end_date:
-        raise ApiError("必须提供开始和结束日期", 
-                      error_code=ErrorCode.API_INVALID_PARAMS,
-                      http_status=400)
-    
-    result = get_financial_composition_data(start_date, end_date)
+    return _finance_section('composition')
+
+
+def _finance_section(section):
+    """保留旧接口的数据结构，附带与完整财务分析相同的来源与限制。"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get('start_date') or not data.get('end_date'):
+        return jsonify(success=False, error='必须提供开始和结束日期'), 400
+    start, end = data['start_date'], data['end_date']
+    try:
+        _validate_finance_dates(start, end)
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    summary = section == 'summary'
+    source = 'finance_summary' if summary else 'revenue.revenue_type'
+    label = '财务汇总' if summary else '收入分类'
+    try:
+        with get_db_connection() as conn:
+            if summary:
+                result = get_financial_summary_data(start, end, conn)
+                _, warnings = _finance_totals(start, end, result, conn)
+            elif not conn.execute('PRAGMA table_info(revenue)').fetchone():
+                result, warnings = {}, ['收入明细数据表不存在。']
+            else:
+                result, warnings = revenue_composition(conn, start, end)
+    except (ValueError, sqlite3.Error, OSError):
+        return jsonify(success=False, error=f'{label}数据不可用，请核对来源、字段与金额。'), 422
+    meta = dict(start_date=start, end_date=end, source=source, warnings=warnings)
     if not result:
-        return jsonify({'success': False, 'error': '所选时间范围没有收入分类数据'}), 404
+        return jsonify(success=False, error=f'所选时间范围没有{label}数据', meta=meta), 404
+    return jsonify(success=True, data=result, meta=meta)
 
-    return jsonify({
-        'success': True, 
-        'data': result,
-        'meta': {
-            'start_date': start_date,
-            'end_date': end_date,
-            'source': 'revenue.revenue_type'
-        }
-    })
 
-# 添加新的统一财务分析API端点
 def _finance_dates():
     """Resolve both endpoints' date range, rejecting partial and invalid input."""
     start, end = request.args.get('start_date'), request.args.get('end_date')
@@ -721,17 +792,19 @@ def _finance_dates():
         if date_range not in {'today', 'yesterday', 'week', 'month', 'quarter', 'year'}:
             raise ValueError('不支持该日期范围')
         start, end = date_range_to_dates(date_range)
-    try:
-        parsed_start = datetime.strptime(start, '%Y-%m-%d').date()
-        parsed_end = datetime.strptime(end, '%Y-%m-%d').date()
-        if parsed_start.isoformat() != start or parsed_end.isoformat() != end or parsed_start > parsed_end:
-            raise ValueError
-    except ValueError:
-        raise ValueError('日期无效或开始日期晚于结束日期') from None
+    _validate_finance_dates(start, end)
     return start, end
 
 
-def _finance_totals(start, end, summary):
+def _validate_finance_dates(start, end):
+    try:
+        if _date(start) > _date(end):
+            raise ValueError
+    except ValueError:
+        raise ValueError('日期无效或开始日期晚于结束日期') from None
+
+
+def _finance_totals(start, end, summary, conn=None):
     """Difference is available only when monthly profit data is comparable."""
     totals = {'income': None, 'expense': None, 'balance': None, 'balance_rate': None}
     for field in ('income', 'expense'):
@@ -739,7 +812,7 @@ def _finance_totals(start, end, summary):
         if values and all(math.isfinite(v) for v in values) and math.isfinite(sum(values)):
             totals[field] = sum(values)
     try:
-        with get_db_connection() as conn:
+        with (nullcontext(conn) if conn is not None else get_db_connection()) as conn:
             evidence = query_metric(conn, 'profit', start, end, grain='month')
         warnings = list(evidence['warnings'])
         start_month = datetime.strptime(start, '%Y-%m-%d').year * 12 + datetime.strptime(start, '%Y-%m-%d').month
@@ -778,21 +851,14 @@ def get_financial_analysis():
     current_app.logger.info(f"获取财务分析数据: {date_range}, {start_date} 至 {end_date}")
     
     try:
-        # 获取财务汇总数据
-        summary_data = get_financial_summary_data(start_date, end_date)
-        
-        # 获取收入构成数据
-        composition_data = get_financial_composition_data(start_date, end_date)
-        
-        # 获取部门收入数据
-        department_data = get_department_finance_data(start_date, end_date)
-        
-        totals, warnings = _finance_totals(start_date, end_date, summary_data)
+        with get_db_connection() as conn:
+            summary_data, composition_data, department_data, totals, warnings = _financial_snapshot(conn, start_date, end_date)
         # 构建响应
         return jsonify({
             'success': True,
             'data': {
                 'summary': summary_data,
+                'periods': periods_in_range(date.fromisoformat(start_date), date.fromisoformat(end_date), 'month'),
                 'totals': totals,
                 'warnings': warnings,
                 'composition': composition_data,
@@ -820,12 +886,10 @@ def export_financial_data():
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
     try:
-        summary = get_financial_summary_data(start_date, end_date)
-        composition = get_financial_composition_data(start_date, end_date)
-        department = get_department_finance_data(start_date, end_date)
+        with get_db_connection() as conn:
+            summary, composition, department, totals, warnings = _financial_snapshot(conn, start_date, end_date)
         if not summary and not composition and not department['departments']:
             return jsonify({'success': False, 'error': '所选期间没有可导出的财务数据'}), 404
-        totals, warnings = _finance_totals(start_date, end_date, summary)
         import csv
         output = io.StringIO(newline='')
         writer = csv.writer(output)
@@ -836,14 +900,14 @@ def export_financial_data():
         writer.writerow(['收支差额（非会计利润）', totals['balance'] if totals['balance'] is not None else '不可用'])
         for warning in warnings:
             writer.writerow(['提示', cell(warning)])
-        writer.writerow(['财务汇总数据'])
+        writer.writerow(['财务汇总数据（来源 finance_summary）'])
         writer.writerow(['日期', '类型', '金额'])
         for row in summary:
             writer.writerow([cell(row['date']), cell(row['type']), row['amount']])
-        writer.writerow(['收入构成数据'])
+        writer.writerow(['收入构成数据（来源 revenue）'])
         for name, value in composition.items():
             writer.writerow([cell(name), value])
-        writer.writerow(['科室财务数据'])
+        writer.writerow(['科室财务数据（来源 department_revenue）'])
         writer.writerow(['科室', '收入', '支出'])
         for name, income, expense in zip(department['departments'], department['income'], department['expense']):
             writer.writerow([cell(name), income, expense if expense is not None else ''])
@@ -857,40 +921,36 @@ def export_financial_data():
         return jsonify({'success': False, 'error': '导出失败，请核对财务数据'}), 500
 
 # 财务数据使用真实记录。不存在、为空或不完整均不生成数值。
-def get_financial_summary_data(start_date, end_date):
-    with get_db_connection() as conn:
+def get_financial_summary_data(start_date, end_date, conn=None):
+    with (nullcontext(conn) if conn is not None else get_db_connection()) as conn:
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('finance_summary',)).fetchone()
         if not exists:
             return []
-        rows = conn.execute("SELECT date, type, amount FROM finance_summary WHERE date(date) BETWEEN ? AND ? AND date(date) = substr(date, 1, 10) AND date(date) = date(date, '+0 days') ORDER BY date", (start_date, end_date)).fetchall()
+        rows = conn.execute(f"""SELECT date, type, amount FROM finance_summary
+            WHERE date(date) BETWEEN ? AND ? AND {_valid_date('date')} ORDER BY date""", (start_date, end_date)).fetchall()
     if any(not isinstance(row[2], (int, float)) or not math.isfinite(row[2]) for row in rows):
         raise ValueError('财务汇总存在缺失或非数值金额，无法计算')
     return [{'date': row[0], 'type': row[1], 'amount': row[2]} for row in rows]
 
 
-def get_financial_composition_data(start_date, end_date):
-    # revenue_type 是同一笔收入的一种分类，避免将就诊类型与项目类别混合求和。
-    with get_db_connection() as conn:
-        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('revenue',)).fetchone()
-        if not exists:
-            return {}
-        invalid = conn.execute("SELECT COUNT(*) FROM revenue WHERE date BETWEEN ? AND ? AND (amount IS NULL OR typeof(amount) NOT IN ('integer', 'real'))", (start_date, end_date)).fetchone()[0]
-        if invalid:
-            raise ValueError('收入分类存在无效或缺失金额，无法统计')
-        rows = conn.execute("SELECT COALESCE(NULLIF(TRIM(revenue_type), ''), '未分类') AS type_name, SUM(amount) FROM revenue WHERE date BETWEEN ? AND ? GROUP BY type_name ORDER BY type_name", (start_date, end_date)).fetchall()
-    return {(row[0] if row[0] else '未分类'): row[1] for row in rows if row[1] is not None}
+def get_department_finance_data(start_date, end_date, conn=None):
+    with (nullcontext(conn) if conn is not None else get_db_connection()) as conn:
+        return department_finance(conn, start_date, end_date)
 
 
-def get_department_finance_data(start_date, end_date):
-    with get_db_connection() as conn:
-        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", ('department_revenue',)).fetchone()
-        if not exists:
-            return {'departments': [], 'income': [], 'expense': [], 'warnings': ['未找到科室收入数据']}
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(department_revenue)').fetchall()}
-        required = {'date', 'department', 'total_income'}
-        if not required.issubset(columns):
-            return {'departments': [], 'income': [], 'expense': [], 'warnings': ['科室收入字段不完整']}
-        expense_columns = ('personnel_expense', 'material_expense', 'equipment_expense', 'maintenance_expense', 'other_expense')
-        expense = 'SUM(' + ' + '.join(expense_columns) + ')' if set(expense_columns).issubset(columns) else 'NULL'
-        rows = conn.execute(f"SELECT department, SUM(total_income), {expense} FROM department_revenue WHERE date BETWEEN ? AND ? GROUP BY department ORDER BY SUM(total_income) DESC LIMIT 10", (start_date, end_date)).fetchall()
-    return {'departments': [row[0] for row in rows], 'income': [row[1] for row in rows], 'expense': [row[2] for row in rows], 'warnings': [] if set(expense_columns).issubset(columns) else ['缺少科室成本数据，无法计算科室支出和利润']}
+def _financial_snapshot(conn, start, end):
+    summary = get_financial_summary_data(start, end, conn)
+    totals, warnings = _finance_totals(start, end, summary, conn)
+    try:
+        composition, composition_warnings = revenue_composition(conn, start, end)
+        warnings.extend(composition_warnings)
+    except (MetricError, sqlite3.Error):
+        composition = {}
+        warnings.append('收入明细或分类不可用，请核对数据来源。')
+    department = department_finance(conn, start, end)
+    if composition and totals['income'] is not None:
+        revenue = sum(composition.values())
+        if not math.isclose(revenue, totals['income'], rel_tol=1e-9, abs_tol=1e-6):
+            warnings.append(f"财务汇总收入为 {totals['income']:,.2f} 元，收入明细为 {revenue:,.2f} 元。两表来源和口径可能不同，请核对。")
+    warnings.insert(0, '收支汇总来自 finance_summary，收入构成来自 revenue，科室财务来自 department_revenue，口径及完整性需核对。')
+    return summary, composition, department, totals, list(dict.fromkeys(warnings))

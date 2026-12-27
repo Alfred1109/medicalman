@@ -170,7 +170,7 @@ class DataAnalyzer:
 
     @staticmethod
     def analyze_outpatient_trends(df, time_column=None, value_column=None, groupby_column=None,
-                                  *, comparable=None, last_month=None):
+                                  *, comparable=None, last_month=None, group_comparable=None):
         """按观测月份汇总，仅相邻月份可计算环比。"""
         if df.empty:
             return {'error': '数据为空'}
@@ -182,13 +182,13 @@ class DataAnalyzer:
         group_cols = ([groupby_column] if groupby_column else []) + ['年月']
         monthly = df.groupby(group_cols, dropna=False)[value_column].sum(min_count=1).reset_index()
 
-        def describe(group):
+        def describe(group, can_compare=comparable):
             group = group.sort_values('年月').copy()
             group['增长率'] = None
             if len(group) >= 2:
                 for i in range(1, len(group)):
                     old, new = group.iloc[i - 1], group.iloc[i]
-                    if comparable and not comparable(old['年月'], new['年月']):
+                    if can_compare and not can_compare(old['年月'], new['年月']):
                         continue
                     if pd.Period(new['年月'], freq='M').ordinal - pd.Period(old['年月'], freq='M').ordinal == 1 and pd.notna(old[value_column]) and old[value_column] > 0 and pd.notna(new[value_column]):
                         group.iloc[i, group.columns.get_loc('增长率')] = float((new[value_column] / old[value_column] - 1) * 100)
@@ -202,7 +202,7 @@ class DataAnalyzer:
                     '月度数据': group.astype(object).where(pd.notna(group), None).to_dict('records')}
         if groupby_column:
             overall = monthly.groupby('年月', dropna=False)[value_column].sum(min_count=1).reset_index()
-            return {**describe(overall), '分组分析': {str(name): describe(group) for name, group in monthly.groupby(groupby_column, dropna=False)},
+            return {**describe(overall), '分组分析': {str(name): describe(group, group_comparable or comparable) for name, group in monthly.groupby(groupby_column, dropna=False)},
                     '原始数据': monthly.astype(object).where(pd.notna(monthly), None).to_dict('records')}
         return describe(monthly)
 
@@ -463,10 +463,10 @@ class DataVisualizer:
             return None
 
     @staticmethod
-    def create_outpatient_trend_chart(df, x='日期', y='数量', color=None, title="门诊量趋势分析"):
+    def create_outpatient_trend_chart(df, x='日期', y='数量', color=None, title="门诊量趋势分析", *, periods=None):
         """按月绘制已入库人次。空月断开，单月也展示数据点。"""
         dates = pd.to_datetime(df[x]).dt.to_period("M")
-        months = pd.period_range(dates.min(), dates.max(), freq="M")
+        months = pd.PeriodIndex(periods, freq='M') if periods else pd.period_range(dates.min(), dates.max(), freq="M")
         groups = df.groupby(color, dropna=False) if color else [("门诊人次", df)]
         fig = go.Figure()
         for name, group in groups:

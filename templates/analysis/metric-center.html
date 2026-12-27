@@ -1,0 +1,107 @@
+{% extends 'base.html' %}
+{% block title %}{{ metric.label }} · 指标中心 - 医疗管理系统{% endblock %}
+{% block breadcrumb %}<li class="breadcrumb-item active">指标中心</li>{% endblock %}
+{% block page_title %}指标中心{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static', filename='css/metric-center.css') }}">{% endblock %}
+{% block content %}
+<div class="metric-center">
+    <details id="metric-directory" open>
+        <summary>指标目录 <span>{{ catalog|length }} 项</span></summary>
+        <div class="metric-search" hidden>
+            <label class="visually-hidden" for="metric-search">搜索指标或来源</label>
+            <input id="metric-search" class="form-control" type="search" placeholder="搜索指标或来源" autocomplete="off">
+            <p id="metric-empty" role="status" hidden>没有匹配项，请修改关键词。</p>
+        </div>
+        <nav aria-label="指标目录">
+        {% for key, item in catalog.items() %}
+            {% if loop.changed(item.group) %}
+            <h2>{{ item.group }}</h2>
+            {% endif %}
+            <a href="{{ url_for('analytics.metric_center', metric=key, start_date=start, end_date=end) }}"
+               data-source="{{ item.source }}" {% if selected == key %}aria-current="page"{% endif %}>
+                {{ item.label }}<span>{{ item.unit }}</span>
+            </a>
+        {% endfor %}
+        </nav>
+    </details>
+    <article class="metric-sheet" aria-labelledby="metric-title">
+        <header>
+            <div class="metric-meta">{{ metric.group }} <span>口径 v{{ metric.version }} · 只读</span></div>
+            <h2 id="metric-title" tabindex="-1">{{ metric.label }}</h2>
+            <p>{{ metric.definition }}</p>
+            <dl class="metric-definition">
+                <dt>计算方式</dt><dd>{{ metric.formula }}</dd>
+                <dt>分母</dt><dd>{{ metric.denominator or '不适用' }}</dd>
+                <dt>单位</dt><dd>{{ metric.unit }}</dd>
+                <dt>数据来源</dt><dd>{{ metric.source }} <span>按 {{ metric.date_field }} 统计</span></dd>
+                <dt>数据接入</dt><dd>{% for source, item in sources.items() %}
+                    <div><a class="source-link" href="{{ url_for('intake.index', source=source, metric=selected, start_date=start, end_date=end) }}">{{ item.label }} · 接入与核查</a></div>
+                {% endfor %}</dd>
+            </dl>
+            {% if selected == 'revenue' %}
+            <p class="metric-note">这里核算收入明细。财务页的收支汇总来自另一张表，两者应分别核对。</p>
+            {% elif selected == 'profit' %}
+            <p class="metric-note">每月必须同时有收入和支出。缺月、缺项或日期无效时，暂停计算差额。</p>
+            {% elif selected == 'performance' %}
+            <p class="metric-note">仅可核查已结束的完整月份。记录数按匹配的科室、专科和月份组合计。</p>
+            {% endif %}
+        </header>
+        <section id="metric-review" aria-labelledby="review-title">
+            <h3 id="review-title">核查数据<span>全院范围</span></h3>
+            <form id="quality-form" action="{{ url_for('analytics.metric_center') }}#metric-review" method="get">
+                <input type="hidden" name="metric" value="{{ selected }}">
+                <input type="hidden" name="inspect" value="1">
+                <label>开始日期<input class="form-control" type="date" name="start_date" value="{{ start }}" max="{{ current }}" required></label>
+                <label>结束日期<input class="form-control" type="date" name="end_date" value="{{ end }}" max="{{ current }}" required></label>
+                <button type="submit" class="btn btn-primary">核查数据</button>
+            </form>
+            <p id="quality-progress" class="metric-note" role="status">{% if not error and not result %}尚未核查。选择日期后可查看缺失月份、重复候选和最近业务日期。{% endif %}</p>
+            {% if error %}<p id="quality-error" role="alert">{{ error }}</p>{% endif %}
+            {% if result %}
+            {% set states = {'observed':'有可用记录', 'empty':'期间未查到可归属记录', 'attention':'需要核对', 'unavailable':'暂不可算'} %}
+            {% set check_labels = {'unknown':'有限制', 'attention':'需核对', 'observed':'已检查'} %}
+            <div id="quality-result">
+                {% for source, stamp in updates.items() %}
+                <p class="metric-note">{{ sources[source].label }} · {% if stamp %}最近导入 {{ stamp.imported[:19]|replace('T', ' ') }}{% if stamp.corrected %}，最近更正 {{ stamp.corrected[:19]|replace('T', ' ') }}{% endif %}（UTC+8）{% else %}暂无平台接入记录，更新时间未知{% endif %}。外部更新未跟踪。</p>
+                {% endfor %}
+                <div class="metric-verdict" data-state="{{ result.state }}">
+                    <h4 role="status">{{ states[result.state] }} <span>{{ metric.label }} · {{ start }} 至 {{ end }}</span></h4>
+                    {% if result.total is not none %}
+                    <div class="metric-reading"><strong>{{ amount(result.total) }} {{ metric.unit }}</strong>
+                        <span>按可用记录计算 · {{ result.observed_months }} / {{ result.expected_months }} 个月有可用值</span></div>
+                    {% endif %}
+                    {% for warning in result.warnings %}<p>{{ warning }}</p>{% endfor %}
+                </div>
+                {% if result.months %}
+                <table class="metric-months">
+                    <caption>按月核查 · 仅统计所选日期</caption>
+                    <thead><tr><th scope="col">月份</th><th scope="col">{{ metric.label }}（{{ metric.unit }}）</th><th scope="col">{{ '匹配组合数' if selected == 'performance' else '记录数' }}</th></tr></thead>
+                    <tbody>
+                    {% for row in result.months %}
+                        <tr data-state="{{ row.state }}">
+                            <th scope="row">{{ row.period }}</th>
+                            <td>{% if row.value is not none %}{{ amount(row.value) }}{% if row.state == 'attention' %}（待核对）{% endif %}{% elif row.state == 'empty' %}缺失{% elif row.state == 'unavailable' %}不可算{% else %}无可用值{% endif %}</td>
+                            <td>{{ row.records if row.records is not none else '—' }}</td>
+                        </tr>
+                        {% if row.detail %}<tr><td colspan="3">{{ row.detail }}</td></tr>{% endif %}
+                    {% endfor %}
+                    </tbody>
+                </table>
+                {% endif %}
+                <h4>核查依据</h4>
+                {% if result.latest_date %}
+                <p class="metric-note">最近业务日期　所选期间 {{ result.range_latest_date or '未查到' }}　数据源 {{ result.latest_date }}</p>
+                {% endif %}
+                <dl class="metric-checks">
+                    {% for item in result.checks if item.detail not in result.warnings %}
+                    <dt>{{ item.label }} <span data-state="{{ item.state }}">{{ check_labels[item.state] }}</span></dt><dd>{{ item.detail }}</dd>
+                    {% endfor %}
+                </dl>
+                <a class="metric-back" href="#metric-title">返回指标口径 ↑</a>
+            </div>
+            {% endif %}
+        </section>
+    </article>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/metric-center.js') }}"></script>{% endblock %}

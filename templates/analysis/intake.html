@@ -1,0 +1,150 @@
+{% extends 'base.html' %}
+{% block title %}{{ item.label }} · 数据接入 - 医疗管理系统{% endblock %}
+{% block breadcrumb %}<li class="breadcrumb-item active">数据接入</li>{% endblock %}
+{% block page_title %}数据接入{% endblock %}
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/metric-center.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/intake.css') }}">
+{% endblock %}
+{% macro time(value) -%}<time datetime="{{ value }}">{{ value[:19]|replace('T', ' ') }}</time>{%- endmacro %}
+{% macro page_url(n) -%}
+{{ back(source, batch=batch.id, page=n) if batch else back(source, tab=tab, page=n) }}
+{%- endmacro %}
+{% block content %}
+<div class="metric-center intake">
+    <details id="metric-directory" open>
+        <summary>数据来源 <span>{{ sources|length }} 类</span></summary>
+        <nav aria-label="数据来源">
+        {% for key, definition in sources.items() %}
+            {% if key == 'revenue' %}<h2>财务</h2>{% elif key == 'visits' %}<h2>诊疗业务</h2>{% elif key == '门诊量' %}<h2>门诊目标管理</h2>{% endif %}
+            <a href="{{ back(key, tab=tab if tab in ('history','upload') else none) }}"
+               {% if source == key %}aria-current="page"{% endif %}>{{ definition.label }}</a>
+        {% endfor %}
+        </nav>
+    </details>
+    <article class="metric-sheet" aria-labelledby="metric-title">
+        <header>
+            <div class="metric-meta">{{ '管理员' if admin else '分析师 · 只读' }} · {{ source }}
+                <a id="report-link" href="{{ report }}">{{ '按原范围复查指标' if scope else '到指标中心核查' }} ↗</a>
+            </div>
+            <h2 id="metric-title">{{ item.label }}</h2>
+            {% if tab != 'error' %}
+            {% if stamp %}
+            <p class="metric-note stamps"><span>最近导入 {{ time(stamp.imported) }}</span>{% if stamp.corrected %}<span>最近更正 {{ time(stamp.corrected) }}</span>{% endif %}<span>UTC+8</span></p>
+            {% else %}
+            <p class="metric-note">暂无平台接入记录。外部更新和历史数据的接入时间未知。</p>
+            {% endif %}
+            {% endif %}
+        </header>
+        <nav class="intake-tabs" aria-label="接入与质量">
+            {% if admin %}<a {% if tab == 'upload' %}aria-current="page"{% endif %} href="{{ back(source) }}">导入文件</a>{% endif %}
+            <a {% if tab == 'scan' %}aria-current="page"{% endif %} href="{{ back(source, tab='scan') }}">异常定位</a>
+            <a {% if tab in ('history','batch','edit') %}aria-current="page"{% endif %} href="{{ back(source, tab='history') }}">更新记录</a>
+        </nav>
+        <section>
+        {% if tab == 'error' %}
+            <h3>操作未完成</h3>
+            <p class="intake-warning" role="alert">{{ error }}</p>
+            <div class="intake-actions"><a href="{{ back(source) }}">返回来源</a><a href="{{ back(source, tab='history') }}">查看更新记录</a></div>
+        {% elif tab == 'upload' and admin %}
+            <div class="intake-line">
+                <h3>准备文件</h3>
+                <a id="template" download href="{{ url_for('intake.template', source=source) }}">下载 CSV 模板 ↓</a>
+            </div>
+            <p>{{ item.grain }}</p>
+            <p class="intake-fields">{{ item.headers|join(' · ') }}</p>
+            <p>业务编号须在本来源内唯一且固定。请只上传新增记录，用文本格式保留编号前导零。{% if item.guidance %}{{ item.guidance }}须使用去标识化代号。{% endif %}{% if '专科' in item.fields %}没有专科时留空。{% endif %}</p>
+            <form id="intake-form" enctype="multipart/form-data" action="{{ url_for('intake.commit', source=source, **scope) }}" method="post" data-preview="{{ url_for('intake.preview', source=source, **scope) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label for="file">选择文件</label>
+                <div class="intake-picker">
+                    <input id="file" class="form-control" type="file" name="file" accept=".csv,.xlsx" aria-describedby="file-help" required>
+                    <button type="button" id="preview" class="btn btn-primary" disabled>校验文件</button>
+                </div>
+                <p id="file-help" class="metric-note">CSV 或单工作表 XLSX，最多 8 MB、5,000 条。不含公式或个人资料。校验不会写入业务库。</p>
+                <noscript>请启用 JavaScript 后校验文件。</noscript>
+                <p role="status" id="intake-status"></p>
+                <div id="intake-preview" tabindex="-1"></div>
+            </form>
+        {% elif tab == 'scan' %}
+            {% if scan.checked %}
+            <h3>全表核查 · {{ total }} 行需核对</h3>
+            <p>行号为当前数据库行号，可能随外部整理变化。请结合来源台账复核，历史记录须回原系统处理。</p>
+            {% else %}<h3>无法逐行核查</h3>{% endif %}
+            {% for note in scan.notes %}<p class="metric-note">{{ note }}</p>{% endfor %}
+            {% for row in scan.rows %}
+            <div class="intake-row">
+                <h4>库内行号 {{ row.rowid }} · {{ row.fields }}</h4>
+                <p>{{ row.problem }}</p>
+            </div>
+            {% endfor %}
+        {% elif tab == 'history' %}
+            <h3>已导入 {{ total }} 个批次</h3>
+            <p>这里只统计本入口已提交的操作，日期范围按导入时的业务日期显示。{% if admin %}打开批次可更正并查看每次修改。{% else %}明细和更正仅对管理员开放。{% endif %}</p>
+            {% for row in batches %}
+            <div class="intake-row">
+                <div class="intake-line">
+                    <h4>批次 #{{ row.id }} · {{ row.count }} 条 · 更正 {{ row.changes }} 次</h4>
+                    {% if admin %}<a href="{{ back(source, batch=row.id) }}">打开批次 #{{ row.id }} →</a>{% endif %}
+                </div>
+                <p>{{ row.start }} 至 {{ row.end }}</p>
+                <p class="metric-note">{{ time(row.created) }} · 账号 #{{ row.actor }}</p>
+            </div>
+            {% else %}
+            <p class="metric-note">尚无批次。已有业务数据仍可在「异常定位」中核查。</p>
+            {% endfor %}
+        {% elif tab == 'batch' %}
+            <h3>批次 #{{ batch.id }} · 已入库 {{ batch.count }} 条</h3>
+            <p>{{ time(batch.created) }} · 账号 #{{ batch.actor }}</p>
+            <p>导入时的业务期间为 {{ batch.start }} 至 {{ batch.end }}。以下按原文件行号显示当前值，隐藏业务编号及人员代号。</p>
+            {% for row in records %}
+            <div class="intake-row" id="row-{{ row.id }}">
+                <div class="intake-line">
+                    <h4>第 {{ row.line }} 行 · 版本 {{ row.revision }}</h4>
+                    {% if row.data %}<a href="{{ url_for('intake.record', source=source, rid=row.id, page=page, **scope) }}">更正第 {{ row.line }} 行</a>{% endif %}
+                </div>
+                {% if row.data %}
+                    <p>{% for field, value in row.data.items() %}{{ item.fields[field][0] }} {{ display(value) }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+                {% else %}<p class="intake-warning">原记录已移除或被外部改动，已停用更正。请核对原始台账。</p>{% endif %}
+                {% for change in row.changes %}
+                <div class="intake-change">
+                    <p>版本 {{ change.revision }} · {{ time(change.created) }} · 账号 #{{ change.actor }}</p>
+                    {% for field, diff in change.diff.items() %}<p>{{ field }}　{{ display(diff[0]) }} → <strong>{{ display(diff[1]) }}</strong></p>{% endfor %}
+                    <p>更正原因　{{ change.reason }}</p>
+                </div>
+                {% endfor %}
+            </div>
+            {% endfor %}
+        {% elif tab == 'edit' %}
+            <h3>更正批次 #{{ rec.batch_id }} · 第 {{ rec.line }} 行</h3>
+            <p>修改后将立即更新业务表并保留新旧值。恢复原值时请再次更正。业务编号和人员代号不能改写。</p>
+            {% if error %}<p class="intake-warning" id="edit-error" tabindex="-1" role="alert">{{ error }}</p>{% endif %}
+            <form method="post" id="edit-form" autocomplete="off">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="revision" value="{{ rec.revision }}">
+                {% for field, meta in item.editable.items() %}
+                <label>{{ meta[0] }} <span>原值 {{ display(data[field]) }}</span>
+                    <input class="form-control" name="{{ field }}" maxlength="100" value="{{ request.form.get(field, display(data[field]) if data[field] is not none else '') }}" {% if meta[1] != 'specialty' %}required{% endif %}>
+                </label>
+                {% endfor %}
+                <label>更正原因 <span>请勿填写个人资料</span>
+                    <input class="form-control" name="reason" maxlength="200" value="{{ request.form.get('reason', '') }}" required>
+                </label>
+                <div class="intake-actions">
+                    <button class="btn btn-primary" type="submit">保存更正</button>
+                    <a href="{{ back(source, batch=rec.batch_id, page=page, _anchor='row-' ~ rec.id) }}">取消并返回批次</a>
+                </div>
+            </form>
+        {% endif %}
+        {% if total and (total > limit or page > 1) %}
+        <nav class="intake-actions" aria-label="分页">
+            {% if page > 1 %}<a href="{{ page_url(page - 1) }}">上一页</a>{% endif %}
+            第 {{ page }} 页，共 {{ (total + limit - 1) // limit }} 页
+            {% if page * limit < total %}<a href="{{ page_url(page + 1) }}">下一页</a>{% endif %}
+        </nav>
+        {% endif %}
+        </section>
+    </article>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/intake.js') }}"></script>{% endblock %}

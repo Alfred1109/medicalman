@@ -112,6 +112,60 @@ class AnalyticsTest(unittest.TestCase):
         self.assertEqual(ask('2026-11-30')['analysis']['最近环比增长率'], 100)
         self.assertIsNone(ask('2026-12-26')['analysis']['最近环比增长率'])
 
+    def test_department_coverage_is_checked_for_each_pair_and_overall_even_when_grouped(self):
+        self.app.config['ANALYSIS_TODAY'] = '2026-12-26'
+        self.conn.executescript("""
+            CREATE TABLE visits (visit_date TEXT, visit_type TEXT, department TEXT);
+            INSERT INTO visits VALUES ('2026-09-01','门诊',NULL),
+              ('2026-10-01','门诊','内科'),('2026-10-01','门诊','外科'),('2026-11-02','门诊','内科');
+        """)
+        def data(group=None, start='2026-10-01'):
+            res = self.client.post('/analytics/api/outpatient/trends',
+                                   json=dict(start_date=start, end_date='2026-11-30', group_by=group))
+            self.assertEqual(res.status_code, 200, res.json)
+            self.assertNotIn('scope_members', res.json['evidence'])
+            return res.json
+        for group in (None, '科室'):
+            body = data(group)
+            self.assertEqual([r['数量'] for r in body['analysis']['月度数据']], [2, 1])
+            self.assertIsNone(body['analysis']['最近环比增长率'])
+            self.assertIn('科室覆盖不一致', str(body['evidence']['warnings']))
+            if group:
+                self.assertEqual(body['analysis']['分组分析']['内科']['最近环比增长率'], 0)
+        self.conn.execute("INSERT INTO visits VALUES ('2026-11-03','门诊','外科')")
+        self.assertEqual(data(start='2026-09-01')['analysis']['最近环比增长率'], 0)
+        self.conn.execute('UPDATE visits SET department=NULL')
+        self.assertIsNone(data()['analysis']['最近环比增长率'])
+
+    def test_partial_or_unnamed_departments_are_shown_outside_ranking(self):
+        self.conn.executescript("""
+            CREATE TABLE visits (visit_date TEXT, visit_type TEXT, department TEXT);
+            INSERT INTO visits VALUES ('2026-01-01','门诊','内科'), ('2026-02-01','门诊','内科'),
+              ('2026-03-01','门诊','内科'), ('2026-01-01','门诊','外科'), ('2026-01-02','门诊','外科'),
+              ('2026-03-01','门诊','外科'), ('2026-03-02','门诊','外科'), ('2026-03-03','门诊','   ');
+        """)
+        res = self.client.post('/analytics/api/outpatient/department-comparison',
+                               json=dict(start_date='2026-01-01', end_date='2026-03-31'))
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertEqual(res.json['summary_data'], [{'科室': '内科', '数量': 3}])
+        self.assertCountEqual(res.json['partial_data'], [{'科室': '外科', '数量': 4}, {'科室': '未标注', '数量': 1}])
+        self.assertNotIn('外科', str(res.json['chart_data']['data']))
+        self.assertIn('内科', str(res.json['chart_data']['data']))
+
+    def test_completion_rejects_current_month_with_records_including_last_day(self):
+        self.app.config['ANALYSIS_TODAY'] = '2026-12-31'
+        self.conn.executescript("""
+            CREATE TABLE 目标值 (年, 月, 科室, 专科, 目标值);
+            CREATE TABLE 门诊量 (日期, 科室, 专科, 数量);
+            INSERT INTO 目标值 VALUES ('2026','11','内科','A',100), ('2026','12','内科','A',100);
+            INSERT INTO 门诊量 VALUES ('2026-11-01','内科','A',60), ('2026-12-01','内科','A',30);
+        """)
+        path = '/analytics/api/outpatient/completion-rate'
+        response = self.client.post(path, json=dict(year=2026, month=12))
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('已结束', response.json['error'])
+        self.assertEqual(self.client.post(path, json=dict(year=2026, month=11)).json['analysis']['整体完成率'], 60)
+
     def test_missing_month_does_not_get_called_month_on_month_growth(self):
         frame = pd.DataFrame({'日期': ['2026-01-01', '2026-03-01'], '数量': [10, 20]})
         result = DataAnalyzer.analyze_outpatient_trends(frame, '日期', '数量')
@@ -211,16 +265,32 @@ class AnalyticsTest(unittest.TestCase):
         const fs = require('fs'), vm = require('vm'), assert = require('assert');
         const elements = {};
         function element(id) { return elements[id] ||= {value:'', textContent:'', addEventListener(name, fn) {this[name] = fn;}}; }
-        global.document = {getElementById: element, addEventListener(name, fn) {if (name === 'DOMContentLoaded') fn();}};
+        const rows = [];
+        element('finance-trend-details').querySelector = () => ({
+            replaceChildren() {rows.length=0;},
+            insertRow() {
+                const cells = []; rows.push(cells);
+                return {append(n) {cells.push(n);}, insertCell() {const cell={}; cells.push(cell); return cell;}};
+            }
+        });
+        global.document = {getElementById: element, createElement() {return {};},
+            addEventListener(name, fn) {if (name === 'DOMContentLoaded') fn();}};
         global.window = {addEventListener() {}};
-        global.fetch = async () => ({ok:true, json: async () => ({success:true, data:{summary:[], totals:{income:9000,expense:2000,balance:7000,balance_rate:77.78},composition:{},department:{}}})});
+        global.fetch = async () => ({ok:true, json: async () => ({success:true, data:{
+            periods:['2026-09','2026-10','2026-11'],
+            summary:[{date:'2026-09-10',type:'income',amount:9000},{date:'2026-11-01',type:'income',amount:0}],
+            totals:{income:9000,expense:2000,balance:7000,balance_rate:77.78},composition:{},department:{}}})});
         vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
         setImmediate(() => {
             assert(element('metric-totalRevenue').textContent.includes('9,000'));
+            assert.strictEqual(rows.length,3);
+            assert.strictEqual(rows[1][1].textContent,'缺失');
+            assert.strictEqual(rows[2][1].textContent,'¥0.00');
             element('finance-start').value = '2026-12-01'; element('finance-end').value = '2026-10-01';
             element('finance-filter').submit({preventDefault() {}});
             assert.strictEqual(element('metric-totalRevenue').textContent, '—');
             assert.strictEqual(element('metric-balance').textContent, '—');
+            assert(element('finance-trend-details').hidden);
             assert(element('finance-status').textContent.includes('有效'));
         });
         '''

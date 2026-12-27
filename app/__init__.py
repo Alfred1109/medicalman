@@ -179,6 +179,7 @@ def register_blueprints(app):
     from app.routes.auth_routes import auth_bp
     from app.routes.ai_chat_routes import ai_chat_bp
     from app.routes.analytics_routes import analytics_bp
+    from app.routes.intake_routes import intake_bp
     from app.routes.nlp_routes import nlp_bp
     from app.routes.settings_routes import settings_bp
     
@@ -198,6 +199,7 @@ def register_blueprints(app):
     app.register_blueprint(api_bp, url_prefix='/api')
     app.register_blueprint(ai_chat_bp, url_prefix='/chat')
     app.register_blueprint(analytics_bp, url_prefix='/analytics')
+    app.register_blueprint(intake_bp, url_prefix='/analytics/intake')
     app.register_blueprint(nlp_bp, url_prefix='/nlp')
     app.register_blueprint(settings_bp, url_prefix='/settings')
 

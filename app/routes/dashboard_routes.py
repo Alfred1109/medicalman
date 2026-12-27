@@ -7,7 +7,8 @@ import traceback
 from flask import Blueprint, current_app, jsonify, make_response, request
 from app import csrf
 from app.routes.auth_routes import api_login_required
-from app.services.metrics import METRICS, MetricError, query_metric
+from app.services.metrics import METRICS, MetricError, _valid_date, query_metric
+from app.services.finance_data import revenue_composition
 from app.services.safe_query import analysis_connection as get_db_connection
 from app.utils.error_handler import api_error_handler
 from app.services.analysis_report import render_report
@@ -59,7 +60,9 @@ def get_dashboard_data(start_date=None, end_date=None, date_range='week'):
             try:
                 result = query_metric(conn, key, start_date, end_date,
                                       grain=grain, by_department=by_department)
-                warnings.extend(result.get('warnings', []))
+                label = METRICS[key]['label'] + ('分科' if by_department else '日趋势' if grain == 'day' else '')
+                if not by_department or result['rows']:
+                    warnings.extend(f'{label} · {note}' for note in result['warnings'])
                 return result
             except (MetricError, sqlite3.Error) as exc:
                 current_app.logger.warning('仪表盘指标 %s 暂不可用: %s', key, exc)
@@ -80,19 +83,16 @@ def get_dashboard_data(start_date=None, end_date=None, date_range='week'):
         depts = sorted(set().union(*(set(values) for values in dept_values.values())))
 
         try:
-            revenue_rows = _rows(conn, '''SELECT revenue_type, SUM(amount) FROM revenue
-                WHERE date(date) BETWEEN ? AND ? GROUP BY revenue_type ORDER BY SUM(amount) DESC''',
-                (start_date, end_date))
-            composition = ([{'name': row[0] or '未分类', 'value': row[1]}
-                            for row in revenue_rows if row[1] is not None]
-                           if revenue['total'] is not None else [])
-        except sqlite3.Error:
+            revenue_rows, revenue_warnings = revenue_composition(conn, start_date, end_date, evidence=revenue)
+            composition = [{'name': name, 'value': value} for name, value in revenue_rows.items()]
+            warnings.extend(f'收入 · {note}' for note in revenue_warnings)
+        except (sqlite3.Error, MetricError):
             composition = []
             warnings.append('收入构成暂不可用，请核对数据表及口径。')
 
         try:
-            diagnosis_rows = _rows(conn, '''SELECT diagnosis_group, COUNT(*) FROM admissions
-                WHERE date(admission_date) BETWEEN ? AND ? GROUP BY diagnosis_group
+            diagnosis_rows = _rows(conn, f'''SELECT diagnosis_group, COUNT(*) FROM admissions
+                WHERE date(admission_date) BETWEEN ? AND ? AND {_valid_date('admission_date')} GROUP BY diagnosis_group
                 ORDER BY COUNT(*) DESC''', (start_date, end_date))
             diagnosis = [{'name': row[0] or '未分类', 'value': row[1]} for row in diagnosis_rows]
         except sqlite3.Error:

@@ -81,6 +81,30 @@
 /* 主题特定样式修改 */
 
 /* 深色主题调整 */
+.theme-dark .content-wrapper {
+    background-color: var(--body-bg);
+}
+
+.theme-dark .sidebar .list-group-item.active,
+.theme-dark .sidebar .list-group-item:hover:not(.sidebar-heading) {
+    color: var(--text-primary);
+    background-color: var(--primary-light);
+}
+
+.theme-dark .breadcrumb-item.active,
+.theme-dark .form-control::placeholder {
+    color: var(--text-secondary);
+    opacity: 1;
+}
+
+.theme-dark .breadcrumb-item a {
+    color: #9ad3ff;
+}
+
+.theme-dark input.form-control:is([type=date], [type=month]) {
+    color-scheme: dark;
+}
+
 .theme-dark .navbar {
     background-color: #1a1d21 !important;
 }

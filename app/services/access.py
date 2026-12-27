@@ -9,12 +9,12 @@ def can_analyze(user):
 
 def protect_analysis():
     bp = request.blueprint
-    if bp not in {'dashboard_api', 'analytics', 'api', 'ai_chat', 'dashboard'} and not (
+    if bp not in {'dashboard_api', 'analytics', 'intake', 'api', 'ai_chat', 'dashboard'} and not (
         bp == 'main' and request.path.startswith(('/api/', '/test'))
     ):
         return
     is_page = request.method == 'GET' and (
-        bp == 'dashboard' or (bp == 'analytics' and '/api/' not in request.path)
+        bp in {'dashboard', 'intake'} or (bp == 'analytics' and '/api/' not in request.path)
         or request.endpoint in ('ai_chat.index', 'ai_chat.debug_charts'))
     if not current_user.is_authenticated:
         if is_page:

@@ -13,6 +13,7 @@ from unittest.mock import patch
 from app import create_app, db
 from app.models.user import User
 from app.services import analysis_tasks
+from app.services.metrics import METRICS, METRIC_VERSION, metric_catalog
 
 
 class Integration(unittest.TestCase):
@@ -79,6 +80,43 @@ class Integration(unittest.TestCase):
                 return run
             time.sleep(.025)
         self.fail('异步任务未结束')
+
+    def test_metric_directory_uses_live_catalog_and_only_queries_on_request(self):
+        catalog = metric_catalog()
+        self.assertEqual(set(catalog), set(METRICS))
+        with patch('app.routes.analytics_routes.get_db_connection') as source:
+            for key, item in catalog.items():
+                response = self.client.get('/analytics/metrics', query_string={'metric': key})
+                self.assertEqual(response.status_code, 200)
+                page = response.get_data(as_text=True)
+                self.assertIn(METRICS[key]['definition'], page)
+                self.assertIn(item['formula'], page)
+                self.assertIn(item['denominator'] or '不适用', page)
+                self.assertIn('口径 v' + METRIC_VERSION, page)
+                self.assertIn('尚未核查', page)
+            source.assert_not_called()
+
+    def test_metric_inspection_access_scope_and_failed_input(self):
+        path = '/analytics/metrics'
+        params = dict(metric='revenue', start_date='2026-10-01', end_date='2026-11-30', inspect=1)
+        self.assertEqual(self.app.test_client().get(path, query_string=params).status_code, 302)
+        self.assertEqual(self.auth(3).get(path, query_string=params).status_code, 403)
+        for uid in [1, 2]:
+            response = self.auth(uid).get(path, query_string=params)
+            page = response.get_data(as_text=True)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.cache_control.no_store)
+            self.assertIn('900 元', page)
+            self.assertIn('各月有记录的科室范围不同', page)
+            self.assertNotIn('scope_members', page)
+            self.assertNotIn('外科', page)
+        with patch('app.routes.analytics_routes.get_db_connection') as source:
+            for change in [dict(start_date='2026-12-01'), dict(end_date='2026-02-30'),
+                           dict(end_date='2026-12-27'), dict(metric='unknown')]:
+                res = self.client.get(path, query_string={**params, **change})
+                self.assertEqual(res.status_code, 400)
+                self.assertIn('id="quality-error"', res.get_data(as_text=True))
+            source.assert_not_called()
 
     def test_startup_safeguards_and_absent_finance(self):
         self.assertEqual(self.startup, (0, 900))
@@ -324,6 +362,66 @@ class Integration(unittest.TestCase):
         result = self.ask('2026年10月收入')
         self.assertEqual(self.ask('外科呢？',chat_id=result['chat_id'])['values']['revenue'],200)
 
+    def test_short_date_interval_and_ambiguous_dates_from_chat(self):
+        result = self.ask('2026年10月1-1日收入')
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['values']['revenue'], 100)
+        self.assertEqual((result['plan']['start'], result['plan']['end']),
+                         ('2026-10-01', '2026-10-01'))
+        for question in ('2024年和2026年收入分别是多少', '2026年10月第一周收入',
+                         '2026年10月1日之前收入'):
+            with self.subTest(question=question):
+                answer = self.ask(question)
+                self.assertEqual(answer['status'], 'needs_input')
+                self.assertFalse(answer.get('values'))
+
+    def test_excluded_department_can_be_corrected_in_same_chat(self):
+        first = self.ask('2026年10月内科以外的收入')
+        self.assertEqual(first['status'], 'needs_input')
+        self.assertFalse(first.get('values'))
+        corrected = self.ask('外科', chat_id=first['chat_id'])
+        self.assertEqual(corrected['status'], 'completed')
+        self.assertEqual(corrected['plan']['departments'], ['外科'])
+        self.assertEqual(corrected['values'], {'revenue': 200})
+
+    def test_brief_metric_and_hospital_followups_keep_the_period(self):
+        original = self.ask('2026年10月内科收入')
+        metric = self.ask('门诊量呢', chat_id=original['chat_id'])
+        self.assertEqual(metric['values'], {'outpatient': 2})
+        self.assertEqual(metric['plan']['departments'], ['内科'])
+        self.assertEqual((metric['plan']['start'], metric['plan']['end']),
+                         ('2026-10-01', '2026-10-31'))
+        hospital = self.ask('全院呢', chat_id=original['chat_id'])
+        self.assertEqual(hospital['values'], {'outpatient': 2})
+        self.assertEqual(hospital['plan']['departments'], [])
+        self.assertEqual((hospital['plan']['start'], hospital['plan']['end']),
+                         ('2026-10-01', '2026-10-31'))
+
+    def test_missing_month_survives_chat_history_and_html_report(self):
+        result = self.ask('2026年10月至12月每月收入')
+        self.assertEqual(result['status'], 'completed')
+        self.assertNotIn('增加 100.00%', result['answer'])
+        points = result['charts'][0]['points']
+        self.assertEqual([(point['period'], point['value']) for point in points],
+                         [('2026-10', 300), ('2026-11', 600), ('2026-12', None)])
+        history = self.client.get('/chat/history/' + result['chat_id'])
+        self.assertEqual(history.status_code, 200)
+        self.assertEqual(history.json['runs'][0]['charts'][0]['points'], points)
+        report = self.client.get('/chat/export_chat_report',
+                                 query_string={'format': 'html', 'chat_id': result['chat_id']})
+        self.assertEqual(report.status_code, 200)
+        html = report.get_data(as_text=True)
+        self.assertIn('2026-12', html)
+        self.assertIn('缺失', html)
+
+    def test_unfinished_target_month_cannot_extend_other_metrics_into_the_future(self):
+        pending = self.ask('2026年12月收入和门诊目标完成率')
+        self.assertEqual(pending['status'], 'needs_input')
+        self.assertIn('完整月份', pending['answer'])
+        self.assertFalse(pending['values'])
+        resolved = self.ask('2026年10月', chat_id=pending['chat_id'])
+        self.assertEqual(resolved['values'], {'revenue': 300, 'performance': 20})
+
     def test_monthly_check_skips_revoked_and_opt_out(self):
         item = self.auth(2).post('/chat/query', json={'message':'2026年10月收入'}).json
         path = '/chat/runs/'+item['run_id']+'/watch'
@@ -336,6 +434,34 @@ class Integration(unittest.TestCase):
             runner.invoke(args=['analysis-role','analyst','analyst'])
         self.assertFalse(self.auth(2).post(path, json={'enabled':False}).json['watching'])
         self.assertIn('已创建 0 条',runner.invoke(args=['check-watches']).output)
+
+    def test_watch_revises_when_only_department_coverage_is_corrected(self):
+        run = self.ask('2026年10月收入')
+        watch = '/chat/runs/' + run['run_id'] + '/watch'
+        history = '/chat/history/' + run['chat_id']
+        self.client.post(watch, json={'enabled': True})
+        try:
+            with self.app.app_context():
+                self.assertEqual(self.tasks.check_watches(), 1)
+                self.assertEqual(self.tasks.check_watches(), 0)
+            original = self.client.get(history).json['runs'][-1]
+            self.assertIn('科室覆盖不一致', str(original['warnings']))
+            # 修正科室归属，金额、行数、日期不变。
+            with closing(sqlite3.connect(self.path)) as conn, conn:
+                conn.execute("UPDATE revenue SET department='外科' WHERE date='2026-10-01'")
+            with self.app.app_context():
+                self.assertEqual(self.tasks.check_watches(), 1)
+                self.assertEqual(self.tasks.check_watches(), 0)
+            previous, revised = self.client.get(history).json['runs'][-2:]
+            self.assertEqual(previous, original)
+            self.assertEqual(revised['values'], original['values'])
+            self.assertIn('修订', revised['query'])
+            self.assertNotIn('科室覆盖不一致', str(revised['warnings']))
+            self.assertIn('增加 100.00%', revised['answer'])
+        finally:
+            self.client.post(watch, json={'enabled': False})
+            with closing(sqlite3.connect(self.path)) as conn, conn:
+                conn.execute("UPDATE revenue SET department='内科' WHERE date='2026-10-01'")
 
     def test_metric_selection_and_pending_comparison(self):
         first = self.ask('为什么收入环比下降')

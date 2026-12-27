@@ -163,6 +163,18 @@
     .chart-container {
         height: 300px;
         }
+    .analysis-chart details { margin-top: .75rem; }
+    .analysis-chart .table-responsive { max-height: 20rem; }
+    .analysis-chart table { font-size: .9125rem; font-variant-numeric: tabular-nums; }
+    .analysis-chart th, .analysis-chart td { overflow-wrap: anywhere; }
+    .analysis-chart .table :is(th, td) { padding: .6rem .35rem; }
+    .analysis-chart .table td { text-align: right; }
+    #finance-trend-details th[scope=row] { white-space: nowrap; }
+    .theme-dark .analysis-chart .chart-container { background-color: white; }
+    .analysis-chart:fullscreen { overflow: auto; }
+    .theme-dark .filter-panel, .theme-dark .analysis-chart, .theme-dark .stat-card {
+        background-color: var(--card-bg);
+    }
         
     .filter-panel {
             background-color: white;
@@ -234,7 +246,7 @@
         <div class="filter-actions"><button class="btn btn-primary" type="submit">查询</button></div>
     </form>
     <p id="finance-status" role="status" aria-live="polite">正在读取财务数据…</p>
-    <p>收支仅统计财务汇总表中已入库的金额。月份缺失、收支不全或日期无效时不计算差额。</p>
+    <p>月份缺失、收支不全或日期无效时不计算差额。<a id="finance-quality" href="{{ url_for('analytics.metric_center', metric='revenue') }}">核查收入明细</a></p>
     <div class="stat-cards">
         <div class="stat-card"><div class="stat-title">已记录收入</div><div class="stat-value" id="metric-totalRevenue">—</div></div>
         <div class="stat-card"><div class="stat-title">已记录支出</div><div class="stat-value" id="metric-totalExpense">—</div></div>
@@ -267,6 +279,11 @@
         <div class="chart-container" id="revenue-trend-chart">
             <!-- 图表将通过JavaScript渲染 -->
         </div>
+        <details id="finance-trend-details" hidden><summary>查看月度收支</summary>
+            <div class="table-responsive"><table class="table table-sm" aria-label="月度收支">
+                <thead><tr><th scope="col">月份</th><th scope="col" class="text-end">收入（元）</th><th scope="col" class="text-end">支出（元）</th></tr></thead><tbody></tbody>
+            </table></div>
+        </details>
     </div>
     
     <div class="analysis-chart">
@@ -284,6 +301,11 @@
         <div class="chart-container" id="revenue-composition-chart">
             <!-- 图表将通过JavaScript渲染 -->
         </div>
+        <details id="finance-composition-details" hidden><summary>查看分类金额</summary>
+            <div class="table-responsive"><table class="table table-sm" aria-label="收入构成">
+                <thead><tr><th scope="col">类别</th><th scope="col" class="text-end">金额（元）</th></tr></thead><tbody></tbody>
+            </table></div>
+        </details>
     </div>
     
     <div class="analysis-chart">
@@ -301,10 +323,15 @@
         <div class="chart-container" id="department-finance-chart">
             <!-- 图表将通过JavaScript渲染 -->
         </div>
+        <details id="finance-department-details" hidden><summary>查看科室收支</summary>
+            <div class="table-responsive"><table class="table table-sm" aria-label="科室财务">
+                <thead><tr><th scope="col">科室</th><th scope="col" class="text-end">收入（元）</th><th scope="col" class="text-end">支出（元）</th></tr></thead><tbody></tbody>
+            </table></div>
+        </details>
     </div>
 </div>
 {% endblock %}
     
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/financial-analysis.js') }}"></script>
-{% endblock %} 
+{% endblock %}

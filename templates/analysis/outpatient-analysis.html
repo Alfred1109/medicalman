@@ -1,6 +1,9 @@
 {% extends 'base.html' %}
 {% block title %}门诊分析 - 医疗管理系统{% endblock %}
 {% block page_title %}门诊分析{% endblock %}
+{% block page_actions %}
+<a class="btn btn-outline-primary" id="outpatient-quality" href="{{ url_for('analytics.metric_center', metric='outpatient') }}">核查全院门诊数据</a>
+{% endblock %}
 {% block breadcrumb %}<li class="breadcrumb-item active">门诊分析</li>{% endblock %}
 {% block content %}
 <div class="card mb-3"><div class="card-body">
@@ -13,11 +16,18 @@
 </div></div>
 <div class="card mb-3"><div class="card-body">
     <h2 class="h5">门诊量趋势</h2><p id="trend-status" role="status">请选择日期并查询。</p>
-    <p>总量：<strong id="totalVisits">—</strong>　月均量：<strong id="avgVisits">—</strong>　最近环比：<strong id="growthRate">—</strong></p>
+    <p>已入库人次 <strong id="totalVisits">—</strong>　有记录月份均值 <strong id="avgVisits">—</strong>　最近环比 <strong id="growthRate">—</strong></p>
+    <details id="trend-details" hidden><summary>查看月度数据</summary>
+        <table class="table table-sm"><thead><tr><th scope="col">月份</th><th scope="col">人次</th><th scope="col">环比</th></tr></thead><tbody></tbody></table>
+    </details>
     <div id="trendChart"></div>
 </div></div>
 <div class="card mb-3"><div class="card-body">
-    <h2 class="h5">全院科室对比</h2><p>按所选日期比较全院各科室，不受上方科室筛选影响。</p><p id="department-status" role="status">请选择日期并查询。</p><div id="departmentChart"></div>
+    <h2 class="h5">全院科室对比</h2><p>按所选日期比较全院各科室，不受上方科室筛选影响。</p><p id="department-status" role="status">请选择日期并查询。</p>
+    <div id="department-partial" hidden>
+        <h3 class="h6">未参与排序的已入库人次</h3><ul></ul>
+    </div>
+    <div id="departmentChart"></div>
 </div></div>
 <div class="card mb-3"><div class="card-body">
     <h2 class="h5">目标完成率</h2>
@@ -41,7 +51,7 @@
     const localDate = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
     byId('endDate').value = localDate(today);
     byId('startDate').value = localDate(new Date(today.getFullYear(), today.getMonth() - 1, 1));
-    byId('targetMonth').value = localDate(today).slice(0, 7);
+    byId('targetMonth').value = localDate(new Date(today.getFullYear(), today.getMonth(), 0)).slice(0, 7);
     const requests = new Map();
     async function query(path, body, status, chart, update) {
         const requestId = (requests.get(path) || 0) + 1;
@@ -64,13 +74,38 @@
     byId('outpatient-form').addEventListener('submit', event => {
         event.preventDefault();
         const body = {start_date: byId('startDate').value, end_date: byId('endDate').value};
+        const link = new URL(byId('outpatient-quality').href);
+        link.searchParams.set('start_date', body.start_date);
+        link.searchParams.set('end_date', body.end_date);
+        byId('outpatient-quality').href = link.href;
+        const partial = byId('department-partial');
+        partial.hidden = true;
+        partial.querySelector('ul').replaceChildren();
+        const details = byId('trend-details');
+        details.hidden = true;
+        const months = details.querySelector('tbody');
+        months.replaceChildren();
         ['totalVisits', 'avgVisits', 'growthRate'].forEach(id => byId(id).textContent = '—');
         query('/analytics/api/outpatient/trends', {...body, department: byId('department').value.trim()}, byId('trend-status'), byId('trendChart'), data => {
-            byId('totalVisits').textContent = fmt(data.analysis.总量);
+            byId('totalVisits').textContent = data.analysis.总量;
             byId('avgVisits').textContent = fmt(data.analysis.平均量);
             byId('growthRate').textContent = fmt(data.analysis.最近环比增长率, '%');
+            for (const row of data.analysis.月度数据) {
+                const tr = months.insertRow();
+                tr.insertCell().textContent = row.年月;
+                tr.insertCell().textContent = row.数量 ?? '缺失';
+                tr.insertCell().textContent = fmt(row.增长率, '%');
+            }
+            details.hidden = !months.rows.length;
         });
-        query('/analytics/api/outpatient/department-comparison', body, byId('department-status'), byId('departmentChart'), () => {});
+        query('/analytics/api/outpatient/department-comparison', body, byId('department-status'), byId('departmentChart'), data => {
+            for (const row of data.partial_data || []) {
+                const item = document.createElement('li');
+                item.textContent = row.科室 + ' · ' + row.数量 + ' 人次';
+                partial.querySelector('ul').append(item);
+            }
+            partial.hidden = !data.partial_data?.length;
+        });
     });
     byId('completion-form').addEventListener('submit', event => {
         event.preventDefault();

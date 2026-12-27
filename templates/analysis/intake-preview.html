@@ -1,0 +1,33 @@
+{% if error or issues %}
+<div class="intake-warning">
+    <h3>校验未通过 · 未写入</h3>
+    {% if error %}<p>{{ error }}</p>{% else %}
+    <p>请在原文件修正后重新选择。共 {{ issues|length }} 处问题{% if issues|length > 50 %}，先显示前 50 处{% endif %}。</p>
+    <ul>{% for line, label, message in issues[:50] %}
+        <li>第 {{ line }} 行 · {{ label }} · {{ message }}
+            {% if label == '业务编号' and line in links %}<a href="{{ links[line][0] }}">查看原批次第 {{ links[line][1] }} 行</a>{% endif %}
+        </li>
+    {% endfor %}</ul>
+    {% endif %}
+    <button type="button" data-reselect>重新选择文件</button>
+</div>
+{% elif ticket %}
+<div class="intake-ready">
+    <h3>已通过校验 · 待确认</h3>
+    <p><strong>{{ item.label }} · 新增 {{ count }} 条</strong>　{{ start }} 至 {{ end }}</p>
+    {% for warning in warnings %}<p>{{ warning }}</p>{% endfor %}
+    {% if create %}<p>来源表尚不存在。确认后将创建「{{ source }}」表并写入本批数据。</p>{% endif %}
+    <details>
+        <summary>查看前 {{ sample|length }} 行样例（隐藏编号与代号）</summary>
+        {% for line, digest, ident, row in sample %}
+        <p>第 {{ line }} 行　{% for field in item.editable %}{{ item.fields[field][0] }} {{ display(row[field]) }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+        {% endfor %}
+    </details>
+    <p>确认后整批追加并保留操作记录。请核对来源和范围，在 15 分钟内确认。</p>
+    <input type="hidden" name="ticket" value="{{ ticket }}">
+    <div class="intake-actions">
+        <button type="submit" id="confirm" class="btn btn-primary">确认导入 {{ count }} 条</button>
+        <button type="button" data-reselect>取消并重新选择</button>
+    </div>
+</div>
+{% endif %}

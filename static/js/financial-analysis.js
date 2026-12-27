@@ -6,16 +6,42 @@
     let charts = {};
     let requestId = 0;
 
+    function showTable(name, rows) {
+        const details = document.getElementById(`finance-${name}-details`);
+        if (!details) return;
+        details.hidden = rows.length === 0;
+        if (!rows.length) return;
+        const body = details.querySelector('tbody');
+        body.replaceChildren();
+        for (const [label, ...amounts] of rows) {
+            const row = body.insertRow();
+            const head = document.createElement('th');
+            head.scope = 'row';
+            head.textContent = label || '未标注';
+            row.append(head);
+            for (const amount of amounts) {
+                row.insertCell().textContent = amount == null ? '缺失' : money(amount);
+            }
+        }
+    }
+
     function clearView() {
         ['totalRevenue', 'totalExpense', 'balance', 'balanceRate'].forEach(id => { document.getElementById(`metric-${id}`).textContent = '—'; });
         Object.values(charts).forEach(chart => chart.clear());
+        for (const name of ['trend', 'composition', 'department']) showTable(name, []);
     }
 
     function showChart(name, option) {
         const chart = charts[name];
         if (!chart) return;
+        if (!option.series.some(series => series.data.some(item => item != null))) {
+            chart.setOption({title: {text:'所选期间暂无可用数据', top:'middle', left:'center',
+                textStyle:{fontSize:14, fontWeight:'normal', color:'#526174'}}}, true);
+            return;
+        }
         option.tooltip.renderMode = 'richText';
-        if (name === 'composition') {
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) option.animation = false;
+        if (name === 'composition' && option.series[0].type === 'pie') {
             Object.assign(option.series[0], {center:['50%', '59%'], radius:['32%','58%'],
                 label:{show:false}, labelLine:{show:false}});
             option.legend = {type:'scroll', top:5};
@@ -40,13 +66,20 @@
         const thisRequest = ++requestId;
         clearView();
         if (!start || !end || start > end) { status().textContent = '请选择有效的开始和结束日期。'; return; }
+        const quality = document.getElementById('finance-quality');
+        if (quality?.href) {
+            const link = new URL(quality.href);
+            link.searchParams.set('start_date', start);
+            link.searchParams.set('end_date', end);
+            quality.href = link.href;
+        }
         status().textContent = '正在读取财务数据…';
         try {
             const response = await fetch(`/analytics/api/financial/analysis?${new URLSearchParams({start_date: start, end_date: end})}`, {credentials: 'same-origin'});
             const payload = await response.json();
             if (thisRequest !== requestId) return;
             if (!response.ok || !payload.success) throw new Error(payload.error || '读取财务数据失败');
-            const {summary = [], composition = {}, department = {}, totals = {}, warnings = []} = payload.data || {};
+            const {summary = [], composition = {}, department = {}, totals = {}, warnings = [], periods = null} = payload.data || {};
             document.getElementById('metric-totalRevenue').textContent = money(totals.income);
             document.getElementById('metric-totalExpense').textContent = money(totals.expense);
             document.getElementById('metric-balance').textContent = money(totals.balance);
@@ -58,16 +91,36 @@
                 monthly[month] ||= {income: null, expense: null};
                 monthly[month][row.type] = (monthly[month][row.type] ?? 0) + row.amount;
             });
-            const months = Object.keys(monthly).sort();
-            showChart('trend', {tooltip: {trigger: 'axis'}, legend: {data: ['收入', '支出']}, xAxis: {type: 'category', data: months}, yAxis: {type: 'value', name: '元'}, series: ['income', 'expense'].map((key, i) => ({name: ['收入', '支出'][i], type: 'line', connectNulls: false, data: months.map(month => monthly[month][key])}))});
-            showChart('composition', {tooltip: {trigger: 'item'}, legend: {top: 30}, series: [{name: '收入分类', type: 'pie', radius: ['40%', '70%'], data: Object.entries(composition).map(([name, value]) => ({name, value}))}]});
+            const first = Number(start.slice(0, 4)) * 12 + Number(start.slice(5, 7)) - 1;
+            const last = Number(end.slice(0, 4)) * 12 + Number(end.slice(5, 7)) - 1;
+            const months = Array.isArray(periods) ? periods : last - first < 2000 ? Array.from({length: last - first + 1}, (_, offset) => {
+                const n = first + offset;
+                return `${String(Math.floor(n / 12)).padStart(4, '0')}-${String(n % 12 + 1).padStart(2, '0')}`;
+            }) : [];
+            showTable('trend', months.map(month => [month, monthly[month]?.income, monthly[month]?.expense]));
+            showChart('trend', {tooltip: {trigger: 'axis'}, legend: {data: ['收入', '支出']},
+                xAxis: {type: 'category', data: months}, yAxis: {type: 'value', name: '元'},
+                series: ['income', 'expense'].map((key, i) => ({
+                    name: ['收入', '支出'][i], type: 'line', connectNulls: false, showAllSymbol: true,
+                    symbolSize: 8, data: months.map(month => monthly[month]?.[key] ?? null)
+                }))});
+            const compositionItems = Object.entries(composition);
+            showTable('composition', compositionItems);
+            showTable('department', (department.departments || []).map((name, i) =>
+                [name, department.income?.[i], department.expense?.[i]]));
+            if (compositionItems.some(([, value]) => value < 0) ||
+                (compositionItems.length && compositionItems.every(([, value]) => value === 0))) {
+                showChart('composition', {tooltip: {trigger: 'axis'}, legend: {data: ['收入分类']}, xAxis: {type:'value', name:'元'}, yAxis: {type:'category', data:compositionItems.map(([name]) => name)}, series:[{name:'收入分类', type:'bar', data:compositionItems.map(([, value]) => value)}]});
+            } else {
+                showChart('composition', {tooltip: {trigger: 'item'}, legend: {top: 30}, series: [{name: '收入分类', type: 'pie', radius: ['40%', '70%'], data: compositionItems.map(([name, value]) => ({name, value}))}]});
+            }
             showChart('department', {tooltip: {trigger: 'axis'}, legend: {data: ['收入', '支出']}, grid: {left: 90, right: 20}, xAxis: {type: 'value', name: '元'}, yAxis: {type: 'category', data: department.departments || []}, series: [{name: '收入', type: 'bar', data: department.income || []}, {name: '支出', type: 'bar', data: department.expense || []}]});
             const notes = [];
-            if (!summary.length) notes.push('所选期间没有财务汇总记录');
+            if (!summary.length) notes.push('所选期间未查到可归属的财务汇总记录');
+            if (!months.length) notes.push('所选期间过长，收支趋势图暂不显示');
             if (!Object.keys(composition).length) notes.push('没有收入分类数据');
             if (!department.departments?.length) notes.push('没有科室财务数据');
             notes.push(...(department.warnings || []));
-            notes.push('收支汇总、收入分类和科室收入来自不同数据表，口径及完整性需核对');
             notes.push(...warnings);
             notes.push('收支差额为财务汇总表的收入减支出，不等同于会计利润');
             if (!Object.keys(charts).length) notes.push('图表组件未加载');
