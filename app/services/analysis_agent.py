@@ -12,7 +12,7 @@ from .analysis_experts import AGENTS
 from .analysis_plan import make_plan
 from .analysis_react import check_premise, investigate
 from .analysis_sources import read_sources
-from .metrics import METRICS, MetricError
+from .metrics import METRICS, MetricError, require_closed_months
 from .safe_query import snapshot
 
 
@@ -159,7 +159,14 @@ def analyze(payload, owner, previous, memory, step, cancelled, guard=None):
     if plan['start'] > today().isoformat():
         answer['lines'].append('所选期间尚未开始，请选择已发生的日期。')
         return _finish(answer, 'needs_input', plan)
-    if plan['end'] > today().isoformat() and 'performance' not in plan['metrics']:
+    if 'performance' in plan['metrics']:
+        try:
+            require_closed_months(plan['start'], plan['end'], today())
+        except MetricError as exc:
+            plan['clarification'] = str(exc)
+            answer['lines'].append(plan['clarification'])
+            return _finish(answer, 'needs_input', plan)
+    if plan['end'] > today().isoformat():
         plan['end'] = today().isoformat()
         answer['warnings'].append('所选期间尚未结束，统计截止到今天。')
     scope = '、'.join(plan['departments']) or '全院'

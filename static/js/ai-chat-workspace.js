@@ -137,32 +137,41 @@
   }
 
   function addChart(parent, chart) {
-    const points = Array.isArray(chart?.points) ? chart.points.filter((p) => p && p.value !== null && p.value !== undefined && Number.isFinite(Number(p.value))) : [];
-    if (!points.length) return;
+    const points = Array.isArray(chart?.points) ? chart.points.filter((p) => p && typeof p === 'object') : [];
+    const hasValue = (p) => p.value != null && Number.isFinite(Number(p.value));
+    const measured = points.filter(hasValue);
+    if (!measured.length) return;
     const section = node('section', 'analysis-chart');
     const title = chart.title || '指标变化';
-    section.appendChild(node('h4', '', title));
     const unit = chart.unit || '';
-    section.appendChild(node('p', '', unit ? `单位：${unit}` : '数值以结果表为准'));
+    const heading = node('h4', '', title);
+    if (unit) heading.appendChild(node('span', 'analysis-chart-unit', `（${unit}）`));
+    section.appendChild(heading);
+    const pointLabel = (p, suffix = '') => hasValue(p)
+      ? displayValue(p.value) + suffix + (p.incomplete ? '（部分）' : '') : '缺失';
     // For negative values, a one-sided bar would misrepresent the baseline.
-    if (points.every((point) => Number(point.value) >= 0)) {
-      const max = Math.max(...points.map((point) => Number(point.value)), 0);
+    if (measured.every((point) => Number(point.value) >= 0)) {
+      const max = Math.max(...measured.map((point) => Number(point.value)), 0);
       const bars = node('div', 'analysis-chart-bars');
       points.forEach((point) => {
         const name = [point.period, point.department].filter(Boolean).join(' · ') || '合计';
         const row = node('div', 'analysis-chart-row');
         const track = node('div', 'analysis-chart-track');
-        const bar = node('div', 'analysis-chart-bar');
-        bar.style.width = `${max ? (Number(point.value) / max) * 100 : 0}%`;
-        track.appendChild(bar);
-        row.append(node('span', '', name), track, node('span', '', `${displayValue(point.value)}${unit}`));
+        if (hasValue(point)) {
+          const bar = node('div', 'analysis-chart-bar');
+          bar.style.width = `${max ? (Number(point.value) / max) * 100 : 0}%`;
+          track.appendChild(bar);
+        } else {
+          row.classList.add('is-missing');
+        }
+        row.append(node('span', '', name), track, node('span', '', pointLabel(point, unit)));
         bars.appendChild(row);
       });
       section.appendChild(bars);
     }
     const details = node('details', 'analysis-evidence');
     details.appendChild(node('summary', '', '查看图表数据'));
-    addTable(details, {headers:['时间', '科室', `数值${unit ? `（${unit}）` : ''}`], rows:points.map((p) => [p.period || '合计', p.department || '全部', p.value])}, title);
+    addTable(details, {headers:['时间', '科室', `数值${unit ? `（${unit}）` : ''}`], rows:points.map((p) => [p.period || '合计', p.department || '全部', pointLabel(p)])}, title);
     section.appendChild(details);
     parent.appendChild(section);
   }
@@ -262,10 +271,18 @@
     if (welcome) welcome.hidden = runs.length > 0;
     messages.querySelectorAll('.analysis-message').forEach((item) => item.remove());
     runs.forEach(renderRun);
-    if (nearBottom || runs.length === 1) messages.scrollTop = messages.scrollHeight;
+    if (nearBottom || runs.length === 1) {
+      // 长回答从摘要开始，避免自动滚过范围和可比性提示。
+      const latest = messages.lastElementChild;
+      if (latest?.classList.contains('assistant') && latest.offsetHeight > messages.clientHeight - 32) {
+        messages.scrollTop += latest.getBoundingClientRect().top - messages.getBoundingClientRect().top - 12;
+      } else {
+        messages.scrollTop = messages.scrollHeight;
+      }
+    }
   }
 
-  function startPolling(runId) {
+  function startPolling(runId, returnToInput = false) {
     clearTimeout(polling);
     const expected = generation;
     const poll = async () => {
@@ -275,7 +292,12 @@
         if (expected !== generation) return;
         updateRun(result);
         if (runningStatuses.has(result.status)) polling = setTimeout(poll, 1200);
-        else report('');
+        else {
+          report('');
+          if (returnToInput && document.activeElement === document.body && !historyDialog.open) {
+            input.focus({preventScroll: true});
+          }
+        }
       } catch (error) {
         if (expected !== generation) return;
         report(`暂时无法获取进度：${error.message} 正在重试。`);
@@ -311,7 +333,7 @@
       input.value = '';
       updateRun(run);
       report('');
-      if (runningStatuses.has(run.status)) startPolling(run.run_id);
+      if (runningStatuses.has(run.status)) startPolling(run.run_id, true);
     } catch (error) {
       if (expected !== generation) return;
       report(`提交未确认：${error.message} 可以再次发送。`);

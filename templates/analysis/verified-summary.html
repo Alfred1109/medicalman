@@ -36,7 +36,7 @@
           <thead><tr><th scope="col">月份</th><th scope="col">{{ item.unit }}</th><th scope="col">记录数</th></tr></thead>
           <tbody>{% for row in item.rows %}
           <tr><th scope="row" class="text-nowrap">{{ row.period }}</th>
-            <td>{{ row.value|round(2) if row.value is not none else '—' }}
+            <td>{{ row.value|round(2) if row.value is not none else '缺失' }}
               {% if item.maximum > 0 and row.value is not none %}
               <div class="progress mt-1" style="height:5px" aria-hidden="true">
                 <div class="progress-bar" style="width:{{ 100 * (row.value / item.maximum) }}%"></div>

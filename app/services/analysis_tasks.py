@@ -11,7 +11,7 @@ from app.models.user import User
 from .access import can_analyze
 from .analysis_agent import analyze, today
 from .analysis_store import AnalysisStore, Conflict, public, encode
-from .metrics import query_metric, MetricError
+from .metrics import query_metric, MetricError, scope_changed, has_unidentified_scope
 from .safe_query import snapshot
 
 
@@ -118,11 +118,19 @@ class AnalysisTasks:
                 # 同一月份允许迟到记录产生修订，保持旧报告可复核。只对可见汇总取指纹。
                 with snapshot(self.app.config['DATABASE_PATH']) as conn:
                     observations = [query_metric(conn, key, start.isoformat(), end.isoformat(),
-                                                 plan['departments'], 'month', plan['by_department'])
+                                                 plan['departments'], 'month', plan['by_department'],
+                                                 check_scope=plan.get('allow_breakdown', True))
                                     for key in plan['metrics']]
                 if any(not any(r['period'] == month.strftime('%Y-%m') and r['value'] is not None
                                for r in result['rows']) for result in observations):
                     continue
+                for result in observations:
+                    # 只在可比性改变时引发修订，不因集合顺序或新增内部字段重发完整月份。
+                    if scope_changed(result):
+                        result['scope_changed'] = True
+                    if has_unidentified_scope(result):
+                        result['scope_unidentified'] = True
+                    result.pop('scope_members', None)
                 version = sha256(encode(observations).encode()).hexdigest()
                 if last and json.loads(last['payload']).get('_version') == version:
                     if last['status'] == 'failed' and last['attempt'] < 2:

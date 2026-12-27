@@ -6,7 +6,28 @@ import math
 
 from dateutil.relativedelta import relativedelta
 
-from .metrics import METRICS, MetricError, query_metric
+from .metrics import (METRICS, MetricError, complete_value, has_unidentified_scope,
+                      periods_in_range, query_metric, scope_changed)
+
+
+_SCOPE_WARNING = '科室覆盖不一致。变化仅反映已入库的记录，请先核对是否有科室缺报。'
+_UNCHECKED = '未核对两期科室覆盖，变化仅反映已入库记录。'
+
+
+def _unchecked_scope(result, *periods):
+    return (not result['by_department'] and not result['departments']
+            and result['source'] != 'finance_summary'
+            and ('scope_members' not in result or has_unidentified_scope(result, *periods)))
+
+
+def scope_warning(result, previous, current):
+    """相邻统计期只核对这两期的科室，全院与已指定科室分别处理。"""
+    members = result.get('scope_members', {})
+    varying = result.get('scope_varies', ())
+    if (previous in varying or current in varying or
+            previous in members and current in members and members[previous] != members[current]):
+        return _SCOPE_WARNING
+    return _UNCHECKED if _unchecked_scope(result, previous, current) else None
 
 
 def amount(value):
@@ -99,27 +120,6 @@ def _baseline_period(period, grain, comparison):
     return None
 
 
-def _expected_periods(window, grain):
-    start, end = map(date.fromisoformat, window)
-    if grain == 'total':
-        return ['合计']
-    current = start if grain == 'day' else start.replace(day=1, month=1 if grain == 'year' else start.month)
-    out = []
-    while current <= end:
-        out.append(current.isoformat() if grain == 'day' else current.isoformat()[:7 if grain == 'month' else 4])
-        if len(out) > 2000:
-            raise MetricError('统计周期超过 2000 个，请缩短时间范围。')
-        if current == date.max or (grain == 'month' and current.year == 9999 and current.month == 12) or (grain == 'year' and current.year == 9999):
-            break
-        if grain == 'day':
-            current += timedelta(days=1)
-        elif grain == 'month':
-            current += relativedelta(months=1)
-        else:
-            current += relativedelta(years=1)
-    return out
-
-
 def _change(now, before, key):
     if now is None or before is None:
         return '缺少可比数据'
@@ -132,17 +132,35 @@ def _change(now, before, key):
 
 
 def _has_missing_periods(metric):
-    return any('无记录' in message or '无匹配记录' in message for message in metric['warnings'])
+    return bool(metric.get('incomplete'))
 
 
 def _points(metric, plan):
-    points = [dict(period=r['period'], department=r['department'] or
-                   ('未标注' if metric['by_department'] else '、'.join(plan['departments']) or '全院'),
-                   value=r['value']) for r in metric['rows']]
+    """补齐展示所需的时间轴，缺测值保留为空，不参与任何核算。"""
+    rows = metric['rows']
+    periods = (['合计'] if metric['grain'] == 'total' else
+               periods_in_range(date.fromisoformat(metric['start']), date.fromisoformat(metric['end']), metric['grain']))
+    groups = [None]
+    if metric['by_department']:
+        groups = plan['departments'] or sorted({r['department'] for r in rows}, key=lambda d: d or '')
+    dense = len(periods) * len(groups) <= 2000
+    if dense and _has_missing_periods(metric):
+        indexed = {(row['period'], row['department']): row for row in rows}
+        rows = [indexed.get((p, d), dict(period=p, department=d, value=None)) for p in periods for d in groups]
+    default = '未标注' if metric['by_department'] else '、'.join(plan['departments']) or '全院'
+    points = []
+    for row in rows:
+        department = row['department']
+        unnamed = metric['by_department'] and (not isinstance(department, str) or not department.strip())
+        point = dict(period=row['period'], department=default if unnamed else department or default,
+                     value=row['value'])
+        if row.get('incomplete') or unnamed:
+            point['incomplete'] = True
+        points.append(point)
     if plan['ranking']:
-        points.sort(key=lambda p: (p['period'], p['value'] is None,
+        points.sort(key=lambda p: (p['period'], not complete_value(p), p['value'] is None,
                                    (p['value'] or 0) * (1 if plan.get('ascending') else -1)))
-    return points
+    return points, dense
 
 
 def _adjacent(a, b, grain):
@@ -159,21 +177,24 @@ def _describe(points, result, plan):
     for point in points:
         series[point['department']].append(point)
     if plan['ranking'] and points:
-        latest = max(point['period'] for point in points)
-        rows = [point for point in points if point['period'] == latest and point['value'] is not None]
+        width = {'day': 10, 'month': 7, 'year': 4}.get(result['grain'])
+        latest = result['end'][:width] if width else '合计'
+        rows = [p for p in points if p['period'] == latest and complete_value(p)]
         if rows:
             best = min(point['value'] for point in rows) if plan.get('ascending') else max(point['value'] for point in rows)
             names = [point['department'] for point in rows if point['value'] == best]
             lines.append(f"{latest}排在首位的是{'、'.join(names)}，"
                          f"{amount(best)}{result['unit']}。")
-        if _has_missing_periods(result):
-            warnings.append('存在科室或期间无记录，排名仅包括有记录的科室。')
+        if _has_missing_periods(result) or any(p.get('incomplete') for p in points):
+            warnings.append('数据覆盖不完整，排名仅包括最近一期有完整记录且名称明确的科室。')
     for department, rows in series.items():
         if len(rows) < 2:
             continue
         a, b = rows[-2:]
-        if not _adjacent(a['period'], b['period'], result['grain']) or None in (a['value'], b['value']):
-            warnings.append(f"{department}最近两个统计点不完整，不计算连续变化。")
+        if (not _adjacent(a['period'], b['period'], result['grain']) or None in (a['value'], b['value'])
+                or a.get('incomplete') or b.get('incomplete') or not result['end'].startswith(b['period'])):
+            if not _has_missing_periods(result):
+                warnings.append(f"{department}最近两个统计点不完整，不计算连续变化。")
             continue
         current_window = (plan['start'], plan['end'])
         bounds_a = _period_bounds(a['period'], result['grain'], current_window)
@@ -181,10 +202,14 @@ def _describe(points, result, plan):
         if not _comparable_bounds(bounds_b, bounds_a, result['grain'], 'mom' if result['grain'] != 'day' else None):
             warnings.append(f"{department}最近两个统计期起止日期不一致，不计算连续变化。")
             continue
-        text = (f"{department} {a['period']} 至 {b['period']}，{amount(a['value'])} → "
+        restricted = scope_warning(result, a['period'], b['period'])
+        if restricted:
+            warnings.append(restricted)
+        scope = '全院已入库记录' if restricted else department
+        text = (f"{scope} {a['period']} 至 {b['period']}，{amount(a['value'])} → "
                 f"{amount(b['value'])}{result['unit']}，{_change(b['value'], a['value'], result['metric'])}。")
         lines.append(text)
-        if a['value'] > 0 and abs(b['value'] / a['value'] - 1) >= .2 - 1e-12:
+        if not restricted and a['value'] > 0 and abs(b['value'] / a['value'] - 1) >= .2 - 1e-12:
             warnings.append(f"变化提醒 · {text}绝对变化幅度达到 20%，请先核对数据完整性。")
     return lines[:4], warnings[:8]
 
@@ -197,33 +222,44 @@ def _comparison_rows(target, prior, plan, baseline):
         return [], []
     if grain == 'year' and comparison == 'mom':
         return [], ['按年汇总不能计算逐月环比，请选择按月统计。']
-    now = {(r['period'], r['department']): r['value'] for r in target['rows']}
-    before = {(r['period'], r['department']): r['value'] for r in prior['rows']}
+    now = {(r['period'], r['department']): r for r in target['rows']}
+    before = {(r['period'], r['department']): r for r in prior['rows']}
     if plan['by_department']:
         departments = set(plan['departments']) or {dept for _, dept in (*now.keys(), *before.keys())}
         departments = sorted(departments, key=lambda value: value or '')
     else:
         departments = [None]
-    periods = _expected_periods((plan['start'], plan['end']), grain)
+    periods = periods_in_range(date.fromisoformat(plan['start']), date.fromisoformat(plan['end']), grain)
     if len(periods) * len(departments) > 2000:
         raise MetricError('对照统计点超过 2000 个，请缩短时间或缩小科室范围。')
     rows, warnings = [], []
     for period in periods:
         previous_period = _baseline_period(period, grain, comparison)
         for department in departments:
-            current = now.get((period, department))
-            previous = before.get((previous_period, department)) if previous_period else None
+            current_row = now.get((period, department), {})
+            prior_row = before.get((previous_period, department), {})
+            current, previous = current_row.get('value'), prior_row.get('value')
             status = '缺少可比数据'
             if previous_period and current is not None and previous is not None:
                 current_bounds = _period_bounds(period, grain, (plan['start'], plan['end']))
                 prior_bounds = _period_bounds(previous_period, grain, baseline)
-                if _comparable_bounds(current_bounds, prior_bounds, grain, comparison):
+                if plan['by_department'] and (not isinstance(department, str) or not department.strip()):
+                    status = '科室未标注，无法比较'
+                elif current_row.get('incomplete') or prior_row.get('incomplete'):
+                    status = '数据覆盖不完整'
+                elif (period in target.get('scope_varies', ()) or previous_period in prior.get('scope_varies', ())
+                      or target.get('scope_members', {}).get(period) != prior.get('scope_members', {}).get(previous_period)):
+                    status = '科室覆盖不一致'
+                elif _comparable_bounds(current_bounds, prior_bounds, grain, comparison):
                     status = _change(current, previous, target['metric'])
+                    if _unchecked_scope(target, period) or _unchecked_scope(prior, previous_period):
+                        status = '仅按入库记录，' + status
                 else:
                     status = '日期范围不等，无法比较'
             rows.append([period, previous_period or '无对应日期', department or ('未标注' if plan['by_department'] else '、'.join(plan['departments']) or '全院'), current, previous, status])
-    if any(row[-1] == '缺少可比数据' for row in rows):
-        warnings.append('部分科室或期间缺少可比数据，未补零或计算增长率。')
+    if (not _has_missing_periods(target) and not _has_missing_periods(prior)
+            and any(row[-1] == '缺少可比数据' for row in rows)):
+        warnings.append('部分日期或科室没有对应记录，已跳过这些比较。')
     if any(row[-1] == '日期范围不等，无法比较' for row in rows):
         warnings.append('部分统计期的日期范围不等，未计算增长率。')
     return rows, warnings
@@ -280,7 +316,10 @@ class DomainAgent:
         label = METRICS[key]['label']
         step(f'{self.name} · 核算{label}')
         def compute(start, end):
-            result = query_metric(conn, key, start, end, plan['departments'], plan['grain'], plan['by_department'])
+            check_scope = plan.get('allow_breakdown', True) and (
+                plan['grain'] != 'total' or plan['comparison'] or plan['investigate'])
+            result = query_metric(conn, key, start, end, plan['departments'], plan['grain'], plan['by_department'],
+                                  check_scope=check_scope)
             if len(result['rows']) > 2000:
                 raise MetricError('统计点超过 2000 个，请缩短周期或缩小科室范围。')
             if any(v is not None and not math.isfinite(v) for v in [result['total'], *(r['value'] for r in result['rows'])]):
@@ -297,10 +336,13 @@ class DomainAgent:
         if target['total'] is None:
             answer['missing'].append(label)
             return
-        points = _points(target, plan)
+        points, dense = _points(target, plan)
         answer['values'][key] = target['total']
-        answer['lines'].append(f"{label}为 {amount(target['total'])}{unit}。")
-        if len(points) > 1:
+        qualifier = '（仅含可用记录）' if _has_missing_periods(target) else ''
+        answer['lines'].append(f"{label}为 {amount(target['total'])}{unit}{qualifier}。")
+        if not dense:
+            answer['warnings'].append(f'{label}补齐缺期后超过 2000 个统计点，仅列出已有记录。')
+        elif len(points) > 1:
             answer['charts'].append(dict(title=label, unit=unit, points=points))
         rows = [[p['period'], p['department'], p['value']] for p in points]
         answer['tables'].append(dict(title=label, headers=['期间', '科室', f'{label}（{unit}）'], rows=rows))
@@ -319,7 +361,7 @@ class DomainAgent:
             if other['total'] is None:
                 answer['missing'].append(label + '对照期')
                 return observation
-            reference = _points(other, plan)
+            reference, _ = _points(other, plan)
             answer['tables'].append(dict(title=f'{label}对照期', headers=['期间', '科室', f'{label}（{unit}）'],
                                          rows=[[p['period'], p['department'], p['value']] for p in reference]))
             paired, pair_warnings = _comparison_rows(target, other, plan, baseline)
@@ -332,26 +374,31 @@ class DomainAgent:
             # 同期范围内缺失月份或部分组缺失时，不把不完整的合计当作可比值。
             if _has_missing_periods(target) or _has_missing_periods(other) or pair_warnings:
                 safe = False
-            if plan['grain'] == 'total' and len(_expected_periods((plan['start'], plan['end']), 'month')) > 1:
-                coverage_by_department = plan['by_department'] or len(plan['departments']) > 1
-                now_monthly = query_metric(conn, key, plan['start'], plan['end'], plan['departments'], 'month', coverage_by_department)
-                prior_monthly = query_metric(conn, key, *baseline, plan['departments'], 'month', coverage_by_department)
-                if _has_missing_periods(now_monthly) or _has_missing_periods(prior_monthly):
-                    safe = False
-                if coverage_by_department and {r['department'] for r in now_monthly['rows']} != {r['department'] for r in prior_monthly['rows']}:
-                    safe = False
-            multi_month_mom = (plan['comparison'] == 'mom' and
-                               len(_expected_periods((plan['start'], plan['end']), 'month')) > 1)
+            if plan['by_department'] and ({r['department'] for r in target['rows']} !=
+                                          {r['department'] for r in other['rows']}):
+                safe = False
+                answer['warnings'].append('两期科室覆盖不一致，不能据此判断总体变化。')
+            multi_month_mom = plan['comparison'] == 'mom' and plan['start'][:7] != plan['end'][:7]
+            changed = scope_changed(target, other)
+            restricted = changed or _unchecked_scope(target) or _unchecked_scope(other)
+            if restricted:
+                answer['warnings'].append(_SCOPE_WARNING if changed else _UNCHECKED)
             if multi_month_mom:
                 answer['warnings'].append('多月环比应逐月配对；重叠周期的合计不作为月环比或原因分析依据。')
             if not safe:
-                answer['warnings'].append('本期与对照期日期或数据覆盖不可比，未计算总体变化。')
+                answer['warnings'].append(f'{label}缺少可比数据，未计算总体变化。')
             elif not multi_month_mom:
-                answer['lines'].append(f"{label}与 {baseline[0]} 至 {baseline[1]} 的 "
-                                       f"{amount(other['total'])}{unit} 相比，{_change(target['total'], other['total'], key)}。")
+                # 口径未核实时保留入库值的算术差异，但不能用它确认升降题设或触发归因。
+                prior = f"{baseline[0]} 至 {baseline[1]} 的 {amount(other['total'])}{unit}"
+                change = _change(target['total'], other['total'], key)
+                if restricted:
+                    answer['lines'].append(f"仅比较已入库记录，{label}从 {prior} 变为 {amount(target['total'])}{unit}，{change}。")
+                else:
+                    answer['lines'].append(f"{label}与 {prior} 相比，{change}。")
                 if other['total'] > 0 and abs(target['total'] / other['total'] - 1) >= .2 - 1e-12:
-                    answer['warnings'].append(f'变化提醒 · {label}相对变化幅度达到 20%，请核对数据完整性。')
-            observation.update(prior=other['total'], comparable=safe and not multi_month_mom)
+                    answer['warnings'].append(f'变化提醒 · {label}入库记录变化达到 20%，实际业务升降待核对。'
+                                              if restricted else f'变化提醒 · {label}相对变化幅度达到 20%，请核对数据完整性。')
+            observation.update(prior=other['total'], comparable=safe and not multi_month_mom and not restricted)
             if plan['investigate'] and observation['comparable'] and not plan.get('_defer'):
                 self.investigate(conn, key, plan, baseline, answer, step)
         return observation

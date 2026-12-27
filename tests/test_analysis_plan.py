@@ -362,6 +362,80 @@ class AnalysisPlanTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(self.plan(text)['clarification'])
 
+    def test_specific_date_ranges_and_ambiguous_subperiods(self):
+        for text in ('2026年11月1-15日收入', '2026年11月1日至15日收入', '2026年11月1日到15日收入',
+                     '今年11月1-15日收入', '上个月1日至15日收入'):
+            with self.subTest(text=text):
+                plan = self.plan(text)
+                self.assertEqual((plan['start'], plan['end']), ('2026-11-01', '2026-11-15'))
+                self.assertFalse(plan['clarification'])
+        for text in ('2026年11月第一周收入', '2026年11月前半月收入', '2026年11月下半个月收入',
+                     '2026年11月10日之前收入', '2026年11月10日之后收入',
+                     '2026年11月1日至12月收入', '2026-11-01至2026年12月收入',
+                     '2026-11至2026年12月收入', '2026年11月至2027年收入',
+                     '2026年11月1-35日收入', '2026年11月1日和15日收入', '2026年11月10日前收入',
+                     '2026年11月1日到15收入', '2026年11月前10天收入', '2026年11月前两周收入',
+                     '2026年11月第2个星期收入', '2026年10月头10天收入', '2026年11月15号起收入',
+                     '2026年11月1日及11月3日收入', '2026-11-01、2026-11-03收入'):
+            with self.subTest(text=text):
+                self.assertTrue(self.plan(text)['clarification'])
+        pending = self.plan('2026年11月第一周内科收入')
+        corrected = self.plan('2026年11月1日至7日', pending)
+        self.assertFalse(corrected['clarification'])
+        self.assertEqual((corrected['start'], corrected['end'], corrected['departments'], corrected['metrics']),
+                         ('2026-11-01', '2026-11-07', ['内科'], ['revenue']))
+        pending = self.plan('2026年11月前10天收入')
+        corrected = self.plan('2026年11月1-10日', pending)
+        self.assertFalse(corrected['clarification'])
+        self.assertFalse(corrected['ranking'])
+        self.assertEqual(corrected['end'], '2026-11-10')
+
+    def test_discrete_years_do_not_become_a_continuous_total(self):
+        for text in ('2024年和2026年收入分别是多少', '2024年与2026年收入对比', '2024年和2025年收入'):
+            with self.subTest(text=text):
+                self.assertTrue(self.plan(text)['clarification'])
+        for text in ('2024年至2026年收入', '2024到2026年收入'):
+            plan = self.plan(text)
+            self.assertEqual((plan['start'], plan['end']), ('2024-01-01', '2026-12-31'))
+            self.assertFalse(plan['clarification'])
+        self.assertTrue(self.plan('2024和2026年收入')['clarification'])
+        self.assertTrue(self.plan('2026年1及3月收入')['clarification'])
+        self.assertEqual(self.plan('2026年1-3月收入')['start'], '2026-01-01')
+
+    def test_department_exclusions_are_never_reversed(self):
+        for text in ('2026年11月内科以外的收入', '2026年11月除内科以外的收入',
+                     '2026年11月不包括内科的收入', '2026年11月内科除外的收入',
+                     '2026年11月内科外的收入', '2026年11月除神经外科外的收入',
+                     '2026年11月不算内科收入', '2026年11月非内科收入'):
+            with self.subTest(text=text):
+                pending = self.plan(text)
+                self.assertTrue(pending['clarification'])
+                self.assertEqual(pending['departments'], [])
+                corrected = self.plan('外科', pending)
+                self.assertFalse(corrected['clarification'])
+                self.assertEqual(corrected['departments'], ['外科'])
+                self.assertEqual(corrected['metrics'], ['revenue'])
+                self.assertEqual(corrected['start'], '2026-11-01')
+
+    def test_brief_followups_preserve_scope_and_constraints(self):
+        previous = self.plan('2026年11月内科收入，只查收入')
+        for text, metric, department, comparison in (
+            ('门诊量呢', 'outpatient', ['内科'], None),
+            ('收入同比呢', 'revenue', ['内科'], 'yoy'),
+            ('全院呢', 'revenue', [], None),
+            ('改看外科', 'revenue', ['外科'], None),
+        ):
+            with self.subTest(text=text):
+                plan = self.plan(text, previous)
+                self.assertEqual((plan['metrics'], plan['departments'], plan['comparison']),
+                                 ([metric], department, comparison))
+                self.assertEqual((plan['start'], plan['end']), ('2026-11-01', '2026-11-30'))
+                self.assertFalse(plan['allow_related'])
+                self.assertFalse(plan['clarification'])
+        unrelated = self.plan('门诊量是什么意思呢', previous)
+        self.assertTrue(unrelated['clarification'])
+        self.assertIsNone(unrelated['start'])
+
 
 if __name__ == "__main__":
     unittest.main()

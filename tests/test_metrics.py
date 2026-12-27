@@ -220,6 +220,29 @@ class MetricsTests(unittest.TestCase):
         by_department = self.query('revenue', departments=['内科'], by_department=True, grain='total')
         self.assertTrue(any('内科的1 个月无记录' in w for w in by_department['warnings']))
 
+    def test_monthly_coverage_uses_usable_measurements_not_just_row_counts(self):
+        result = self.query('cmi', end='2026-11-30', grain='year')
+        self.assertEqual(result['total'], 2)
+        self.assertTrue(result['incomplete'])
+        self.assertTrue(result['rows'][0]['incomplete'])
+        self.assertIn('2026-11', str(result['warnings']))
+        self.db.execute("UPDATE drg_records SET weight_score=0 WHERE department='外科'")
+        result = self.query('cmi', end='2026-11-30', grain='year')
+        self.assertFalse(result.get('incomplete'))
+        self.assertAlmostEqual(result['total'], 4 / 3)
+
+    def test_scope_check_is_optional_and_finance_does_not_require_departments(self):
+        self.assertNotIn('scope_members', self.query('revenue'))
+        self.assertNotIn('scope_members', self.query('profit', end='2026-11-30', check_scope=True))
+        observed = self.query('revenue', end='2026-11-30', check_scope=True)
+        self.assertTrue(metrics.scope_changed(observed))
+        self.db.execute('CREATE TABLE revenue_backup AS SELECT date, amount FROM revenue')
+        self.db.execute('DROP TABLE revenue')
+        self.db.execute('ALTER TABLE revenue_backup RENAME TO revenue')
+        summary = self.query('revenue', end='2026-11-30', check_scope=True)
+        self.assertEqual(summary['total'], 1600)
+        self.assertNotIn('scope_members', summary)
+
     def test_performance_discloses_unknown_actual_and_target_periods(self):
         self.db.execute("INSERT INTO 门诊量 VALUES ('2026/10/03','内科','普通',4)")
         self.db.execute("INSERT INTO 目标值 VALUES ('2026','bad','内科','普通',5)")
@@ -227,6 +250,15 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(result['total'], 100)
         self.assertTrue(any('1 条实际量日期和 1 条目标年月无效' in w and '无记录' in w for w in result['warnings']))
         self.assertEqual(result['reconciliation']['status'], 'partial')
+
+    def test_monthly_department_change_is_not_hidden_by_yearly_union(self):
+        for key in ('revenue', 'performance'):
+            for grain, name in [('total', '合计'), ('year', '2026')]:
+                result = self.query(key, end='2026-11-30', grain=grain, check_scope=True)
+                self.assertEqual(result['scope_varies'], [name])
+                self.assertTrue(metrics.scope_changed(result))
+        self.db.execute("INSERT INTO revenue VALUES ('2026-10-10','儿科',0)")
+        self.assertFalse(metrics.scope_changed(self.query('revenue', end='2026-11-30', grain='year', check_scope=True)))
 
 
 if __name__ == '__main__':

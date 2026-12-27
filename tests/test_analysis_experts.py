@@ -114,6 +114,84 @@ class AnalysisExpertsTests(unittest.TestCase):
         self.assertFalse(any('相比' in line for line in self.answer['lines']))
         self.assertTrue(any('未计算总体变化' in warning for warning in self.answer['warnings']))
 
+    def test_year_comparison_checks_months_within_each_year_and_department(self):
+        for year in (2025, 2026):
+            for month in ('01', '02', '03'):
+                self.data((f'{year}-{month}-10', '内科', 100))
+                if not (year == 2026 and month == '02'):
+                    self.data((f'{year}-{month}-10', '外科', 100))
+        result = self.run_analysis(start='2026-01-01', end='2026-03-31', grain='year',
+                                   comparison='yoy', by_department=True, investigate=True)
+        self.assertEqual(result['values']['revenue'], 500)
+        pairs = {row[2]: row[3:] for row in self.paired()}
+        self.assertEqual(pairs['内科'], [300, 300, '持平'])
+        self.assertEqual(pairs['外科'], [200, 300, '数据覆盖不完整'])
+        self.assertIn('2026-02', str(result['warnings']))
+        self.assertNotIn('相比', str(result['lines']))
+        self.assertNotIn('变化提醒', str(result['warnings']))
+        self.assertNotIn('变动分解', str(result['tables']))
+
+    def test_year_comparison_checks_internal_month_scope_even_if_union_is_unchanged(self):
+        for year in (2025, 2026):
+            for month in ('01', '02', '03'):
+                self.data((f'{year}-{month}-10', '内科', 100))
+                if (year, month) != (2026, '02'):
+                    self.data((f'{year}-{month}-10', '外科', 100))
+        result = self.run_analysis(start='2026-01-01', end='2026-03-31', grain='year',
+                                   comparison='yoy', investigate=True)
+        self.assertEqual(self.paired()[0][3:], [500, 600, '科室覆盖不一致'])
+        self.assertIn('仅比较已入库记录', str(result['lines']))
+        self.assertNotIn('变动分解', str(result['tables']))
+        self.assertNotIn('外科', str(result))
+
+    def test_unidentified_and_incomplete_departments_do_not_lead_ranking(self):
+        self.data(('2026-10-01', '内科', 10), ('2026-11-01', '内科', 20),
+                  ('2026-10-01', '外科', 300), ('2026-10-01', None, 100), ('2026-11-01', None, 500))
+        answer = self.run_analysis(start='2026-10-01', end='2026-11-30', grain='total',
+                                   by_department=True, ranking=True)
+        self.assertIn('排在首位的是内科', str(answer['lines']))
+        self.assertEqual(answer['tables'][0]['rows'][0], ['合计', '内科', 30])
+        self.assertIn('名称明确', str(answer['warnings']))
+
+    def test_yearly_trend_skips_incomplete_baseline_and_keeps_real_zero(self):
+        for year in (2024, 2025, 2026):
+            for month in range(1, 13):
+                if (year, month) != (2024, 2):
+                    self.data((f'{year}-{month:02d}-10', '内科', 0 if year == 2026 and month == 2 else 100))
+        result = self.run_analysis(start='2025-01-01', end='2026-12-31', grain='year', comparison='yoy')
+        self.assertEqual(self.paired()[0][3:], [1200, 1100, '数据覆盖不完整'])
+        self.assertEqual(self.paired()[1][3:], [1100, 1200, '减少 8.33%'])
+        self.assertNotIn('相比', str(result['lines']))
+        self.assertIn('减少 8.33%', str(result['lines']))
+
+    def test_selected_departments_cannot_disappear_inside_one_total(self):
+        self.data(('2026-10-01', '内科', 100), ('2026-10-01', '外科', 100),
+                  ('2026-11-01', '内科', 100))
+        result = self.run_analysis(start='2026-11-01', end='2026-11-30', grain='total',
+                                   departments=['内科', '外科'], comparison='mom')
+        self.assertEqual(result['values']['revenue'], 100)
+        self.assertIn('外科', str(result['warnings']))
+        self.assertNotIn('减少', str(result['lines']))
+        self.assertNotIn('变化提醒', str(result['warnings']))
+
+    def test_year_trend_never_rates_a_partial_year_due_to_missing_records(self):
+        for year in (2025, 2026):
+            for month in range(1, 13):
+                if year == 2025 or month <= 3:
+                    self.data((f'{year}-{month:02d}-10', '内科', 100))
+        result = self.run_analysis(start='2025-01-01', end='2026-12-31', grain='year')
+        self.assertNotIn('减少', str(result['lines']))
+        self.assertNotIn('变化提醒', str(result['warnings']))
+
+    def test_missing_period_in_chart_is_distinct_from_zero(self):
+        self.data(('2026-10-10', '内科', 100), ('2026-12-10', '内科', 0))
+        result = self.run_analysis()
+        points = result['charts'][0]['points']
+        self.assertEqual([(p['period'], p['value']) for p in points],
+                         [('2026-10', 100), ('2026-11', None), ('2026-12', 0)])
+        self.assertEqual(result['tables'][0]['rows'][1], ['2026-11', '全院', None])
+        self.assertNotIn('减少', str(result['lines']))
+
     def test_ranking_uses_latest_period_and_reports_ties(self):
         self.data(('2026-10-10', '内科', 999), ('2026-10-10', '外科', 1), ('2026-10-10', '儿科', 1),
                   ('2026-11-10', '内科', 100), ('2026-11-10', '外科', 200), ('2026-11-10', '儿科', 200))
@@ -142,6 +220,18 @@ class AnalysisExpertsTests(unittest.TestCase):
         self.run_analysis(start='2026-10-01', end='2026-10-31', comparison='yoy', investigate=True)
         self.assertFalse(any('变动分解' in table['title'] for table in self.answer['tables']))
         self.assertTrue(any('科室覆盖不一致' in warning for warning in self.answer['warnings']))
+        self.assertEqual(self.paired()[0][-1], '科室覆盖不一致')
+        self.assertNotIn('相比', str(self.answer['lines']))
+
+    def test_replaced_department_blocks_investigation_even_if_the_count_is_unchanged(self):
+        self.data(('2026-10-01', '内科', 100), ('2026-10-01', '外科', 100),
+                  ('2026-11-01', '内科', 100), ('2026-11-01', '儿科', 50))
+        result = self.run_analysis(start='2026-11-01', end='2026-11-30', grain='total',
+                                   comparison='mom', investigate=True)
+        self.assertIn('科室覆盖不一致', str(result['warnings']))
+        self.assertIn('仅比较已入库记录', str(result['lines']))
+        self.assertNotIn('变动分解', str(result['tables']))
+        self.assertNotIn('儿科', str(result))
 
     def test_incomplete_periods_never_produce_rate(self):
         self.data(('2026-02-20', '内科', 100), ('2026-03-20', '内科', 200), ('2026-04-05', '内科', 100))

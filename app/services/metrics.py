@@ -5,6 +5,7 @@
 
 from datetime import date, timedelta
 import calendar
+import json
 import math
 import sqlite3
 
@@ -13,6 +14,7 @@ class MetricError(ValueError):
     """指标无法可靠计算时返回可展示的错误。"""
 
 
+METRIC_VERSION = "1"
 METRICS = {
     "visits": {"label": "就诊人次", "unit": "人次", "source": "visits",
                "definition": "按就诊日期统计 visits 表记录数，包含表内所有就诊类型。"},
@@ -61,6 +63,61 @@ _FIELDS = {
 }
 
 
+def metric_catalog():
+    """展示与计算同源的口径和字段，保留查询结果的既有结构。"""
+    groups = {
+        '门诊与就诊': ('outpatient', 'outpatient_patients', 'visits', 'patients', 'performance'),
+        '住院与手术': ('admissions', 'los', 'surgeries'),
+        '收入与支出': ('revenue', 'expenses', 'profit'),
+        'DRG 病组': ('drg_cases', 'drg_cost', 'cmi'),
+    }
+    formulas = {
+        'visits': '就诊记录条数',
+        'outpatient': '符合门诊类型的就诊记录条数',
+        'patients': '期间内不同患者标识的个数',
+        'outpatient_patients': '期间内符合门诊类型的不同患者标识个数',
+        'performance': '匹配的实际量合计 ÷ 目标量合计 × 100%',
+        'admissions': '入院记录条数',
+        'surgeries': '手术记录条数',
+        'los': '有效住院日合计 ÷ 有效住院日记录数',
+        'revenue': '收入明细金额合计',
+        'expenses': '财务汇总中支出金额合计',
+        'profit': '财务汇总收入合计 − 同表支出合计',
+        'drg_cases': '病组记录条数',
+        'drg_cost': '病组总成本字段合计',
+        'cmi': '非空权重合计 ÷ 非空权重记录数',
+    }
+    denominators = {
+        'performance': '匹配的各科室、专科、月份的目标量之和，不能直接平均各项百分比。',
+        'los': '所选入院记录中住院日非空的记录数。',
+        'cmi': '所选病组记录中权重非空的记录数。',
+    }
+    catalog = {}
+    for group, keys in groups.items():
+        for metric in keys:
+            field = _FIELDS[metric][0] if metric != 'performance' else '日期、年与月'
+            catalog[metric] = dict(METRICS[metric], group=group, version=METRIC_VERSION,
+                                   date_field=field, formula=formulas[metric],
+                                   denominator=denominators.get(metric))
+    return catalog
+
+
+def metric_filter(metric):
+    """业务记录的纳入条件。汇总、来源时效及重复核查使用相同范围。"""
+    if metric in ('outpatient', 'outpatient_patients'):
+        return "visit_type IN ('门诊', '普通门诊', '专家门诊')"
+    if metric == 'expenses':
+        return "type = 'expense'"
+    if metric == 'profit':
+        return "type IN ('income', 'expense')"
+    return '1'
+
+
+def complete_value(row):
+    """是否有可纳入该期间排名或比较的数值，显式零值有效。"""
+    return row.get('value') is not None and not row.get('incomplete')
+
+
 def _date(value):
     try:
         parsed = date.fromisoformat(value)
@@ -71,7 +128,16 @@ def _date(value):
         raise MetricError("日期必须为 YYYY-MM-DD 格式。") from None
 
 
-def _expected_periods(start, end, grain):
+def require_closed_months(start, end, today):
+    """月度目标仅能与已结束月份的实际量比较。"""
+    first, last = _date(start), _date(end)
+    if (first > last or first.day != 1 or last.day != calendar.monthrange(last.year, last.month)[1]
+            or last >= today.replace(day=1)):
+        raise MetricError("门诊目标完成率需要完整月份，请选择完整且已结束的自然月。")
+
+
+def periods_in_range(start, end, grain):
+    """按顺序列出起止日期覆盖的日、月或年，包括没有记录的期间。"""
     if grain == "total":
         return []
     current = start if grain == "day" else start.replace(day=1, month=1 if grain == "year" else start.month)
@@ -96,6 +162,41 @@ def _valid_date(column):
     return (f"COALESCE(typeof(\"{column}\") = 'text' AND "
             f"date(\"{column}\") = substr(\"{column}\", 1, 10) AND "
             f"date(\"{column}\") = date(\"{column}\", '+0 days'), 0)")
+
+
+def _coverage(rows, observed, expected, grain, departments, by_department, warnings, *, invalid_dates=False):
+    """按日或月检查可用值。只标记受影响的汇总行，保留原始统计值和稀疏行数。"""
+    seen = {}
+    for period, department in observed:
+        seen.setdefault(department, set()).add(period)
+    # 明确指定的一组科室必须全部有记录。全院合计不要求每个科室每天都有业务。
+    if not rows:
+        return {'incomplete': True, **({'invalid_dates': True} if invalid_dates else {})}
+    groups = [None]
+    if by_department or len(departments) > 1:
+        groups = departments or sorted({row['department'] for row in rows}, key=lambda name: name or '')
+    affected = set()
+    incomplete = bool(invalid_dates)
+    for department in groups:
+        present = seen.get(department, set())
+        missing = [p for p in expected if p not in present]
+        if not missing:
+            continue
+        incomplete = True
+        prefix = f"{department}的" if department else ""
+        unit = "个月" if grain in ("year", "total") else "个统计周期"
+        example = "、".join(missing[:3]) + ("等" if len(missing) > 3 else "")
+        warnings.append(f"{prefix}{len(missing)} {unit}无记录或无可用数值（{example}），不能视为零。")
+        if grain in ('total', 'year') or (len(departments) > 1 and not by_department):
+            for p in missing:
+                period = '合计' if grain == 'total' else p[:4] if grain == 'year' else p
+                affected.add((period, department if by_department else None))
+    for row in rows:
+        if invalid_dates or row['value'] is None or (row['period'], row['department']) in affected:
+            row['incomplete'] = True
+    if invalid_dates:
+        return {'incomplete': True, 'invalid_dates': True}
+    return {'incomplete': True} if incomplete else {}
 
 
 def _performance(conn, start, end, start_date, end_date, departments, grain, by_department):
@@ -180,24 +281,49 @@ def _performance(conn, start, end, start_date, end_date, departments, grain, by_
         warnings.append(f"所选科室范围内有 {invalid_actual_dates} 条实际量日期和 {invalid_target_dates} 条目标年月无效，无法按期间归属，统计期间可能无记录或不完整，未纳入统计。")
     if not details:
         warnings.append("所选范围没有可匹配的实际量和目标，无法计算完成率。")
-    else:
-        expected = _expected_periods(start_date, end_date, 'month')
-        groups = departments if by_department and departments else ({d['department'] for d in details} if by_department else {None})
-        for dept in groups:
-            seen = {d['period'] for d in details if dept is None or d['department'] == dept}
-            missing = [p for p in expected if p not in seen]
-            if missing:
-                warnings.append(f"{dept + '的' if dept else ''}{len(missing)} 个月无匹配记录，未补零。")
-    return {"metric": "performance", **METRICS['performance'], "version": "1", "start": start, "end": end,
+    per_dept = by_department or len(departments) > 1
+    coverage = _coverage(rows, ((d['period'], d['department'] if per_dept else None) for d in details),
+                         periods_in_range(start_date, end_date, 'month'), grain, departments, by_department,
+                         warnings, invalid_dates=invalid_actual_dates or invalid_target_dates)
+    return {"metric": "performance", **METRICS['performance'], "version": METRIC_VERSION, "start": start, "end": end,
             "grain": grain, "departments": list(departments), "by_department": by_department,
-            "rows": rows, "matched_details": details,
+            "rows": rows, "matched_details": details, **coverage,
             "total": total_actual / total_target * 100 if total_target else None,
             "actual": total_actual if details else None, "target": total_target if details else None,
             "record_count": len(details), "warnings": warnings,
             "reconciliation": {"status": "partial" if details and (invalid_actual_dates or invalid_target_dates) else "passed" if details else "not_applicable", "method": "逐月按科室和专科匹配，分别合计实际量和目标量。"}}
 
 
-def query_metric(conn, metric, start, end, departments=(), grain="month", by_department=False):
+def scope_changed(*results):
+    """比较各个统计期有记录的科室，返回覆盖变化，不推断是否漏报。"""
+    return (any(result.get('scope_varies') for result in results) or
+            len({tuple(names) for result in results for names in result.get('scope_members', {}).values()}) > 1)
+
+
+def has_unidentified_scope(result, *periods):
+    """缺少科室名称的记录不能证明两期来自相同科室。"""
+    members = result.get('scope_members', {})
+    return any(not isinstance(name, str) or not name.strip()
+               for period in (periods or members) for name in members.get(period, ()))
+
+
+def _scope_coverage(pairs, grain):
+    """合计或年报也要检查各月的科室集合，避免并集掩盖期间内的变化。"""
+    groups, varying = {}, set()
+    for month, names in pairs:
+        period = '合计' if grain == 'total' else month[:4] if grain == 'year' else month
+        members = groups.setdefault(period, set(names))
+        if members != names:
+            varying.add(period)
+            members.update(names)
+    result = {'scope_members': {p: sorted(names, key=str) for p, names in groups.items()}}
+    if varying:
+        result['scope_varies'] = sorted(varying)
+    return result
+
+
+def query_metric(conn, metric, start, end, departments=(), grain="month", by_department=False, *,
+                 check_scope=False):
     """在时间窗内按固定口径计算指标，日期边界均包含。"""
     if not isinstance(metric, str) or metric not in METRICS:
         raise MetricError("不支持该指标。")
@@ -217,12 +343,22 @@ def query_metric(conn, metric, start, end, departments=(), grain="month", by_dep
         raise MetricError("一次最多查询 100 个科室。")
     if metric in ("expenses", "profit") and (departments or by_department):
         raise MetricError("财务汇总表没有科室维度，无法按科室计算。")
+    # 仅在核对全院合计时随同聚合读取覆盖集合。该集合不进入答复、报告或模型输入。
+    check_scope = check_scope and not departments and not by_department and metric not in ('expenses', 'profit')
     if metric == "performance":
         try:
-            return _performance(conn, start, end, start_date, end_date, departments, grain, by_department)
+            result = _performance(conn, start, end, start_date, end_date, departments, grain, by_department)
+            if check_scope:
+                groups = {}
+                for detail in result['matched_details']:
+                    month = detail['period']
+                    groups.setdefault(month, set()).add(detail['department'])
+                result.update(_scope_coverage(groups.items(), grain))
+            return result
         except sqlite3.Error as exc:
             raise MetricError(f"指标查询失败：{exc}") from exc
-    expected_periods = _expected_periods(start_date, end_date, grain)
+    coverage_grain = 'day' if grain == 'day' else 'month'
+    expected_periods = periods_in_range(start_date, end_date, coverage_grain)
     meta = METRICS[metric]
     table = meta["source"]
     date_col, aggregate, extra_cols = _FIELDS[metric]
@@ -240,12 +376,7 @@ def query_metric(conn, metric, start, end, departments=(), grain="month", by_dep
             params.extend(departments)
         # Retain the population filter to report unclassified visit types separately.
         population_where = ' AND '.join(where)
-        if metric in ("outpatient", "outpatient_patients"):
-            where.append("visit_type IN ('门诊', '普通门诊', '专家门诊')")
-        if metric == "expenses":
-            where.append("type = 'expense'")
-        elif metric == "profit":
-            where.append("type IN ('income', 'expense')")
+        where.append(metric_filter(metric))
         where_sql = ' AND '.join(where)
         scope_filters = where[2:]
         undated_where = ' AND '.join([f'NOT {_valid_date(date_col)}', *scope_filters])
@@ -263,20 +394,24 @@ def query_metric(conn, metric, start, end, departments=(), grain="month", by_dep
         if metric == "profit":
             # Both types must be present in each period. Missing values are not zero.
             types = conn.execute(f'SELECT DISTINCT type FROM "{table}" WHERE {where_sql}', params).fetchall()
+            if types and invalid_dates:
+                raise MetricError("收支存在日期无效记录，无法可靠计算差额。")
             if types and {r[0] for r in types} != {"income", "expense"}:
                 raise MetricError("同期收入或支出缺失，无法计算收支差额。")
             if types:
                 months = conn.execute(f'SELECT substr(date("{date_col}"),1,7), COUNT(DISTINCT type) '
                                       f'FROM "{table}" WHERE {where_sql} GROUP BY 1', params).fetchall()
-                if len(months) != len(_expected_periods(start_date, end_date, 'month')) or any(r[1] != 2 for r in months):
+                if len(months) != len(periods_in_range(start_date, end_date, 'month')) or any(r[1] != 2 for r in months):
                     raise MetricError("存在月份无记录或仅有收入或支出，无法计算收支差额。")
-                if invalid_dates:
-                    raise MetricError("收支存在日期无效记录，无法可靠计算差额。")
         period_sql = {"day": f'date("{date_col}")', "month": f'substr(date("{date_col}"),1,7)',
                       "year": f'substr(date("{date_col}"),1,4)', "total": "'合计'"}[grain]
         department_sql = 'department' if by_department else 'NULL'
         group_sql = f'{period_sql}, {department_sql}' if by_department else period_sql
         suffix = ", SUM(CASE WHEN type = 'income' THEN 1 ELSE 0 END), SUM(CASE WHEN type = 'expense' THEN 1 ELSE 0 END)" if metric == "profit" else ""
+        check_scope = check_scope and "department" in existing
+        monthly_scope = check_scope and grain in ('year', 'total') and len(expected_periods) > 1
+        if check_scope and not monthly_scope:
+            suffix = ', json_group_array(DISTINCT department)'
         rows = conn.execute(f'SELECT {period_sql}, {department_sql}, {aggregate}, COUNT(*){suffix} FROM "{table}" WHERE {where_sql} GROUP BY {group_sql} ORDER BY 1, 2', params).fetchall()
         if metric == "profit" and any(not row[4] or not row[5] for row in rows):
             raise MetricError("存在仅有收入或支出的统计周期，无法计算收支差额。")
@@ -323,30 +458,29 @@ def query_metric(conn, metric, start, end, departments=(), grain="month", by_dep
             reconciliation = {"status": "not_applicable", "method": "无记录，无法对账。"}
         if not rows:
             warnings.append("所选范围无记录，无法判断实际值是否为零。")
-        elif expected_periods:
-            # Check each requested/observed department independently.
-            groups = departments if by_department and departments else ({row[1] for row in rows} if by_department else {None})
-            for department in groups:
-                observed = {row[0] for row in rows if row[1] == department}
-                missing_periods = [period for period in expected_periods if period not in observed]
-                if missing_periods:
-                    name = f"{department}的" if department else ""
-                    warnings.append(f"{name}{len(missing_periods)} 个统计周期无记录，不能视为零。")
-        elif grain == "total" and rows:
-            # Total comparisons still need month-level coverage, without zero-filling.
-            expected_months = _expected_periods(start_date, end_date, 'month')
-            if len(expected_months) > 1:
-                month_groups = conn.execute(
-                    f'SELECT substr(date("{date_col}"),1,7), {department_sql} FROM "{table}" '
-                    f'WHERE {where_sql} GROUP BY 1, 2', params).fetchall()
-                groups = departments if by_department and departments else ({r[1] for r in month_groups} if by_department else {None})
-                for department in groups:
-                    observed = {r[0] for r in month_groups if r[1] == department}
-                    missing = [p for p in expected_months if p not in observed]
-                    if missing:
-                        warnings.append(f"{department + '的' if department else ''}{len(missing)} 个月无记录，不能视为零。")
-        return {"metric": metric, **meta, "version": "1", "start": start, "end": end,
-                "grain": grain, "departments": list(departments), "by_department": by_department,
+        split_selected = len(departments) > 1 and not by_department
+        if rows and (split_selected or (grain != coverage_grain and len(expected_periods) > 1)):
+            # 年和合计可能掩盖缺月。只核对覆盖，不对去重人数或均值做二次求和。
+            period = period_sql if coverage_grain == 'day' else f'substr(date("{date_col}"),1,7)'
+            department = 'department' if split_selected else department_sql
+            usable = {'patients': "NULLIF(TRIM(patient_id), '') IS NOT NULL",
+                      'outpatient_patients': "NULLIF(TRIM(patient_id), '') IS NOT NULL",
+                      'los': 'length_of_stay IS NOT NULL', 'cmi': 'weight_score IS NOT NULL'}.get(metric, '1')
+            observed = conn.execute(f'SELECT DISTINCT {period}, {department} FROM "{table}" '
+                                    f'WHERE {where_sql} AND {usable}', params)
+        else:
+            observed = ((r['period'] if grain == coverage_grain else expected_periods[0], r['department'])
+                        for r in result_rows if r['value'] is not None)
+        coverage = _coverage(result_rows, observed, expected_periods, grain, departments,
+                             by_department, warnings, invalid_dates=invalid_dates)
+        if monthly_scope:
+            monthly = conn.execute(f'SELECT substr(date("{date_col}"),1,7), json_group_array(DISTINCT department) '
+                                   f'FROM "{table}" WHERE {where_sql} GROUP BY 1', params)
+            coverage.update(_scope_coverage(((month, set(json.loads(names))) for month, names in monthly), grain))
+        elif check_scope:
+            coverage['scope_members'] = {row[0]: sorted(json.loads(row[4]), key=str) for row in rows}
+        return {"metric": metric, **meta, "version": METRIC_VERSION, "start": start, "end": end,
+                "grain": grain, "departments": list(departments), "by_department": by_department, **coverage,
                 "rows": result_rows, "total": None if not whole[1] or (metric in ("patients", "outpatient_patients") and whole[0] == 0) else whole[0],
                 "record_count": whole[1], "warnings": warnings, "reconciliation": reconciliation}
     except sqlite3.Error as exc:

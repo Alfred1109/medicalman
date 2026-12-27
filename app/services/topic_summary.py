@@ -1,5 +1,5 @@
 """旧版专题页的演示图表仅在独立演示环境显示。"""
-from datetime import timedelta
+from datetime import date, timedelta
 from io import BytesIO
 
 from flask import current_app, render_template, request, send_file
@@ -7,7 +7,7 @@ from flask import current_app, render_template, request, send_file
 from .analysis_agent import departments, today
 from .analysis_experts import amount
 from .analysis_report import render_report
-from .metrics import METRICS, MetricError, query_metric
+from .metrics import METRICS, MetricError, periods_in_range, query_metric, require_closed_months
 from .safe_query import snapshot
 
 TOPICS = {
@@ -37,15 +37,29 @@ def topic_page(topic, demo_template):
             try:
                 if department and department not in directory:
                     raise MetricError('未找到所选科室，请确认科室名称。')
+                if key == 'performance':
+                    require_closed_months(start, end, today())
                 metric = query_metric(conn, key, start, end, [department] if department else [], 'month')
                 item['warnings'] = metric['warnings']
                 if metric['total'] is not None:
-                    item['text'] = f"{amount(metric['total'])} {metric['unit']}"
-                    item['rows'] = metric['rows']
+                    qualifier = '（仅含可用记录）' if metric.get('incomplete') else ''
+                    item['text'] = f"{amount(metric['total'])} {metric['unit']}{qualifier}"
+                    periods = periods_in_range(date.fromisoformat(metric['start']),
+                                               date.fromisoformat(metric['end']), 'month')
+                    dense = len(periods) <= 2000
+                    if dense:
+                        observed = {row['period']: row for row in metric['rows']}
+                        item['rows'] = [observed.get(period, dict(period=period, department=None,
+                                                                 value=None, records=0))
+                                        for period in periods]
+                    else:
+                        item['rows'] = metric['rows']
+                        item['warnings'].append('补齐缺期后超过 2000 个月，仅列出已有记录，不绘制趋势图。')
                     item['maximum'] = max((row['value'] or 0 for row in item['rows']), default=0)
                     tables.append(dict(title=item['label'], headers=['月份', item['unit'], '记录数'],
                                        rows=[[r['period'], r['value'], r['records']] for r in item['rows']]))
-                    charts.append(dict(title=item['label'], unit=item['unit'], points=item['rows']))
+                    if dense:
+                        charts.append(dict(title=item['label'], unit=item['unit'], points=item['rows']))
             except MetricError as exc:
                 item['warnings'] = [str(exc)]
             items.append(item)

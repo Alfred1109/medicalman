@@ -168,6 +168,49 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn('目标量从 100 变为 150', result['answer'])
         self.assertEqual(result['react']['trace'][-1]['action'], 'target:performance')
 
+    def test_changed_departments_are_not_passed_to_model_or_used_for_attribution(self):
+        result = self.ask('为什么2026年11月全院门诊量环比下降？')
+        state, menu = self.choose.call_args.args[1:3]
+        self.assertEqual(set(menu), {'coverage:outpatient', 'finish'})
+        self.assertFalse(state['premise'])
+        self.assertNotIn('内科', str(state))
+        self.assertNotIn('外科', str(result))
+        self.assertIn('科室覆盖不一致', str(result['warnings']))
+        self.assertIn('仅比较已入库记录', result['answer'])
+        self.assertNotIn('不支持门诊人次下降', result['answer'])
+        limited = self.ask('为什么2026年11月全院门诊量环比下降，只看全院')
+        self.assertIn('未核对两期科室覆盖', str(limited['warnings']))
+        self.assertIn('仅比较已入库记录', limited['answer'])
+        self.assertFalse(self.choose.call_args.args[1]['premise'])
+        self.assertEqual(set(self.choose.call_args.args[2]), {'coverage:outpatient', 'finish'})
+
+    def test_missing_month_blocks_premise_breakdown_and_alerts_in_both_modes(self):
+        # 2025 年有三个月，2026 年缺 2 月。保留入库金额，不能据此推算降幅或纠正升降题设。
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.executemany("INSERT INTO revenue VALUES (?, '内科', 100)",
+                             [(day,) for day in ('2025-01-01', '2025-02-01', '2025-03-01',
+                                                '2026-01-01', '2026-03-01')])
+        try:
+            question = '为什么2026年1月至3月按年收入同比上升？'
+            result = self.ask(question)
+            state, menu = self.choose.call_args.args[1:3]
+            self.assertEqual(set(menu), {'coverage:revenue', 'finish'})
+            self.assertFalse(state['premise'])
+            self.assertIn('缺少可比', state['observations'][0]['observation'])
+            self.choose.side_effect = react_gateway.DecisionError('unavailable')
+            fallback = self.ask(question)
+            self.assertEqual(fallback['react']['mode'], 'fallback')
+            for item in (result, fallback):
+                self.assertEqual(item['values'], {'revenue': 200})
+                self.assertIn('2026-02', str(item['warnings']))
+                self.assertNotIn('33.33%', str(item))
+                self.assertNotIn('变化提醒', str(item['warnings']))
+                self.assertNotIn('变动分解', str(item['tables']))
+                self.assertNotIn('不支持收入上升', item['answer'])
+        finally:
+            with closing(sqlite3.connect(self.path)) as conn, conn:
+                conn.execute("DELETE FROM revenue WHERE date < '2026-04-01'")
+
     def test_direct_and_restricted_fallback_do_not_add_drg_metrics(self):
         query = '为什么2026年11月DRG总成本环比增加了？'
         direct = self.ask(query, react_mode='off')

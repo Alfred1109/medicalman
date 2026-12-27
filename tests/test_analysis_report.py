@@ -48,6 +48,14 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn('已完成', html)
         self.assertIn('没有可导出的分析记录', report.render_html([]))
 
+    def test_partial_aggregate_is_visible_and_does_not_connect_complete_periods(self):
+        self.runs[0]['charts'][0]['points'][1].update(value=120, incomplete=True)
+        html = report.render_html(self.runs)
+        self.assertIn('120（部分）', html)
+        self.assertIn('空心点', html)
+        self.assertEqual(html.count('<circle '), 3)
+        self.assertNotIn('<polyline', html)
+
     def test_dashboard_titles_and_alert_statuses_are_readable_and_escaped(self):
         run = {
             'status': 'pending', 'query': '仪表盘指标与图表',

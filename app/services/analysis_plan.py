@@ -26,6 +26,7 @@ _METRIC_WORDS = (
     ("los", ("平均住院日", "平均住院天数")),
 )
 
+_RANK_LIMIT = r"(?:前|后)(?:\d+|[一二三四五六七八九十]+)(?![\d一二三四五六七八九十天日周]|个?星期)"
 _UNSUPPORTED = (
     (r"医保|自费|商保|险种|支付方式", "医保或支付方式筛选"),
     (r"性别|男性|女性|男患者|女患者|年龄|岁以上|岁以下", "患者性别或年龄筛选"),
@@ -39,11 +40,15 @@ _UNSUPPORTED = (
     (r"预测|预计|预估|未来|下个月|明年", "未来指标预测"),
     (r"人均|例均|中位数|众数|标准差|百分位|占比|比率|比例|增长百分比|下降百分比", "所询问的统计口径"),
     (r"不包括|不含|排除|除外|剔除|大于|小于|超过|低于|高于|不少于|不超过|[<>≤≥]", "排除或阈值筛选"),
-    (r"(?:前|后)\s*(?:\d+|[一二三四五六七八九十]+)(?:名|个|家|科室)?", "指定数量的排名筛选"),
+    (_RANK_LIMIT, "指定数量的排名筛选"),
 )
 
 _CHINESE_NUMBERS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
                     "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "十二": 12}
+_SUBPERIOD = (r"[前后头第末][一二两三四五六七八九十\d]+个?(?:天|日|周|星期)|"
+              r"[前后上下]半个?月|[上中下]旬|按周|每周|周末|工作日|节假日")
+_RANGE = r"(?:至|到|[-–—~～])"
+_LIST = r"(?:和|与|以及|及|、|，|,)"
 
 
 def _number(value):
@@ -66,9 +71,37 @@ def _shift_month(day, months):
     return date(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
 
 
+def _expand_dates(text, today):
+    """只展开起点与终点都有明确单位的简写，随后统一校验日期和连接词。"""
+    def month_prefix(match):
+        day = _shift_month(today, -1) if match[0] in ('上月', '上个月') else today
+        return f"{day.year}年{day.month}月"
+
+    text = re.sub(r"(今年|去年)(?=\d{1,2}月)", lambda m: f"{today.year - int(m[1] == '去年')}年", text)
+    text = re.sub(r"(?:本月|这个月|当月|上个月|上月)(?=\d)", month_prefix, text)
+    text = re.sub(rf"(?<!\d)(\d{{4}})({_RANGE}|{_LIST})(?=\d{{4}}年)", r"\1年\2", text)
+    text = re.sub(rf"(\d{{4}}年)(\d{{1,2}})({_RANGE}|{_LIST})(?=\d{{1,2}}月)", r"\1\2月\3", text)
+    return re.sub(rf"(?<!\d)(\d{{4}}年)(\d{{1,2}}月)(\d{{1,2}})[日号]?({_RANGE})(\d{{1,2}})[日号]",
+                  r"\1\2\3日\4\2\5日", text)
+
+
+def _month_interval(text, matches, values):
+    if len(values) == 2:
+        joiner = text[matches[0].end():matches[1].start()]
+        distance = (values[1][0] - values[0][0]) * 12 + values[1][1] - values[0][1]
+        if not re.fullmatch(_RANGE, joiner) and not (distance == 1 and re.fullmatch(_LIST, joiner)):
+            return None, None, True, "请说明是连续月份范围还是指定的多个月份。"
+    return _month_start(*values[0]), _month_end(*values[-1]), True, ""
+
+
 def _dates(text, today):
     """返回 (开始, 结束, 是否指定, 错误)，区间首尾包含。"""
     try:
+        # 单侧日期、模糊子周期和其他未支持的细分不能退化成整月或单日。
+        if (re.search(_SUBPERIOD, text) or re.search(r"之前|以前|以往|之后|以后|以来|截至|截止", text)
+                or re.search(r"(?:\d[日号]|\d{4}-\d{1,2}-\d{1,2})(?:[前后起止]|开始)|\d[年月](?:起|开始)", text)):
+            return None, None, True, "请提供该周期的具体起止日期。"
+        text = _expand_dates(text, today)
         relative_periods = re.findall(r"今年|去年|本月|这个月|上个月|上月|本季度|上季度|本周|上周|今天|昨天|(?:最近|近|过去)[\d一二两三四五六七八九十]+(?:个?月|天|日|年)", text)
         if len(relative_periods) > 1 and not (set(relative_periods) == {"今年", "去年"} and re.search(r"同比|对比|比较", text)):
             return None, None, True, "请明确各时间段的比较方式或提供一个连续范围。"
@@ -100,12 +133,12 @@ def _dates(text, today):
         iso = list(re.finditer(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)", text))
         if iso:
             rest = re.sub(r"(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d)", "", text)
-            if re.search(r"(?<!\d)\d{1,2}-\d{1,2}(?!\d)|\d{1,2}月\d{1,2}[日号]", rest):
+            if re.search(r"(?<!\d)\d{1,2}-\d{1,2}(?!\d)|\d{1,2}[月日号]|\d{4}年|\d{4}-\d{1,2}|(?:至|到|[-–—~～])\d", rest):
                 return None, None, True, "请为起止日期分别提供完整年份。"
             values = [date(*map(int, item.groups())) for item in iso]
             if len(values) > 2:
                 return None, None, True, "请提供一个连续的日期范围。"
-            if len(values) == 2 and re.search(r"(?:和|与|以及|、)", text[iso[0].end():iso[1].start()]) and (values[1] - values[0]).days > 1:
+            if len(values) == 2 and not re.fullmatch(_RANGE, text[iso[0].end():iso[1].start()]):
                 return None, None, True, "请说明是连续日期范围还是指定的多个日期。"
             return values[0], values[-1], True, ""
 
@@ -113,6 +146,9 @@ def _dates(text, today):
         if full_days:
             if len(full_days) > 2:
                 return None, None, True, "请提供一个连续的日期范围。"
+            rest = re.sub(r"(?:(\d{4})年)?\d{1,2}月\d{1,2}[日号]", "", text)
+            if re.search(r"\d{4}年|\d{1,2}[月日号]|\d{4}-\d{1,2}|(?:至|到|[-–—~～])\d", rest):
+                return None, None, True, "请提供完整且连续的起止日期。"
             current_year = None
             values = []
             for match in full_days:
@@ -122,25 +158,29 @@ def _dates(text, today):
                 if current_year is None:
                     return None, None, True, "请补充日期所属的年份。"
                 values.append(date(current_year, int(month), int(day)))
-            if len(values) == 2 and re.search(r"(?:和|与|以及|、)", text[full_days[0].end():full_days[1].start()]) and (values[1] - values[0]).days > 1:
+            if len(values) == 2 and not re.fullmatch(_RANGE, text[full_days[0].end():full_days[1].start()]):
                 return None, None, True, "请说明是连续日期范围还是指定的多个日期。"
             return values[0], values[-1], True, ""
 
         # ISO 年月按完整自然月处理，多个离散月份不能扩成连续区间。
         iso_months = list(re.finditer(r"(?<!\d)(\d{4})-(\d{1,2})(?![-\d])", text))
         if iso_months:
+            rest = re.sub(r"(?<!\d)\d{4}-\d{1,2}(?![-\d])", "", text)
+            if re.search(r"\d{4}年|\d{1,2}月|\d{1,2}[日号]", rest):
+                return None, None, True, "请提供完整且连续的年月范围。"
             if len(iso_months) > 2:
                 return None, None, True, "请提供一个连续的月份范围。"
             values = [(int(m.group(1)), int(m.group(2))) for m in iso_months]
-            if len(values) == 2 and re.search(r"和|与|以及|、", text[iso_months[0].end():iso_months[1].start()]):
-                distance = (values[1][0] - values[0][0]) * 12 + values[1][1] - values[0][1]
-                if distance != 1:
-                    return None, None, True, "请说明是连续月份范围还是指定的多个月份。"
-            return _month_start(*values[0]), _month_end(*values[-1]), True, ""
+            return _month_interval(text, iso_months, values)
 
         # 支持 2026 年 10 月至 12 月，以及 2026 年 10 月和 11 月。
         months = list(re.finditer(r"(?:(\d{4})年)?(\d{1,2})月(?![\d日号])", text))
         if months:
+            if re.search(r"\d{1,2}月\d|\d{1,2}[日号]", text):
+                return None, None, True, "请提供完整且连续的起止日期。"
+            rest = re.sub(r"(?:(?:\d{4})年)?\d{1,2}月(?![\d日号])", "", text)
+            if re.search(r"\d{4}年|\d{4}-\d{1,2}", rest):
+                return None, None, True, "请提供完整且连续的年月范围。"
             if len(months) > 2:
                 return None, None, True, "请提供一个连续的月份范围。"
             years = [int(m.group(1)) for m in months if m.group(1)]
@@ -152,16 +192,16 @@ def _dates(text, today):
                 if match.group(1):
                     current_year = int(match.group(1))
                 values.append((current_year, int(match.group(2))))
-            if len(values) == 2 and re.search(r"(?:和|与|以及|、)", text[months[0].end():months[1].start()]):
-                distance = (values[1][0] - values[0][0]) * 12 + values[1][1] - values[0][1]
-                if distance != 1:
-                    return None, None, True, "请说明是连续月份范围还是指定的多个月份。"
-            return _month_start(*values[0]), _month_end(*values[-1]), True, ""
+            return _month_interval(text, months, values)
 
         years = re.findall(r"(?<!\d)(\d{4})年", text)
         if years:
             if len(years) > 2:
                 return None, None, True, "请提供一个连续的年份范围。"
+            if len(years) == 2 and not re.search(r"\d{4}年" + _RANGE + r"\d{4}年", text):
+                return None, None, True, "请说明是连续年份范围还是指定的多个年份。"
+            if re.search(r"\d{1,2}月|\d{1,2}[日号]", text):
+                return None, None, True, "请提供完整且连续的起止日期。"
             return date(int(years[0]), 1, 1), date(int(years[-1]), 12, 31), True, ""
 
         if "今年" in text:
@@ -236,16 +276,25 @@ def _is_followup(text, date_specified, explicit_metrics, selected):
         return True
     if re.fullmatch(r"(?:那)?(?:(?:为什么|为何)(?:会)?(?:下降|降低|增长|上涨|上升|下跌|减少|增加|下滑)?(?:了)?|原因|同比|环比|按科室看|按月看|按日看)[呢吗呀啊？?。！!]*", text):
         return True
-    if selected and re.fullmatch(r"(?:那)?(?:" + "|".join(re.escape(s) for s in selected) + r")(?:呢|吗|？|\?)*", text):
+    if selected and re.fullmatch(r"(?:那|改看|换看)?(?:" + "|".join(re.escape(s) for s in selected) + r")[呢吗呀啊？?。！!]*", text):
         return True
+    if re.fullmatch(r"全院(?:的)?[呢吗呀啊？?。！!]+", text):
+        return True
+    if explicit_metrics and not date_specified and re.search(r"[呢吗？?]$", text):
+        remainder = text
+        for _, phrases in _METRIC_WORDS:
+            for phrase in sorted(phrases, key=len, reverse=True):
+                remainder = re.sub(re.escape(phrase), "", remainder, flags=re.IGNORECASE)
+        if re.fullmatch(r"(?:同比|环比)?[呢吗呀啊？?。！!]+", remainder):
+            return True
     if text.startswith("那") and (selected or explicit_metrics or date_specified or re.search(r"同比|环比|按月|排名|趋势", text)):
         return True
     if date_specified and not explicit_metrics and not selected:
-        remainder = re.sub(r"\d{4}-\d{1,2}(?:-\d{1,2})?|\d{4}年|\d{1,2}月(?:\d{1,2}[日号])?|"
+        remainder = re.sub(r"\d{4}-\d{1,2}(?:-\d{1,2})?|\d{4}年|\d{1,2}月(?:\d{1,2}[日号]?)?|\d{1,2}[日号]|"
                            r"(?:近|最近|过去)[\d一二两三四五六七八九十]+(?:个?月|天|日|年)|"
                            r"(?:第)?[一二三四1-4]季度?|今年|去年|本月|这个月|当月|上个月|上月|"
                            r"本季度|这季度|本季|上季度|上个季度|上季|今天|今日|昨天|昨日|"
-                           r"至|到|和|与|及|、|的|数据|呢|吗|？|\?|。|!|！", "", text)
+                           r"至|到|[-–—~～]|和|与|及|、|的|数据|呢|吗|？|\?|。|!|！", "", text)
         return not remainder
     return False
 
@@ -276,7 +325,8 @@ def _find_departments(text, departments):
         r"(?:年\d{1,2}月|\d{4}-\d{1,2}(?:-\d{1,2})?|本月|上月|上个月|今年|去年)"
         r"(?:的|全院|医院|为什么|为何|调查|分析)*([\u4e00-\u9fff]{1,12}?科)(?=的|收入|营收|门诊|患者|就诊|手术|和|与|、|$)", text
     ):
-        if match.group(1) not in available:
+        candidate = re.sub(r"^(?:" + _SUBPERIOD + r")(?:的)?", "", match.group(1))
+        if candidate not in available:
             unknown = True
     return list(dict.fromkeys(name for _, name in sorted(found))), unknown
 
@@ -301,7 +351,11 @@ def make_plan(query, today, previous=None, departments=()):
     excluded = re.findall(
         r"(?:不需要|不要|不用|不想|无需|不必|不再|禁止|不得|别|不(?=查|看|分析|统计|核对|比较|调查|涉及|关联|按|分|拆|细分))"
         r"([^，,。；;！？?!]*)", text)
-    negated_department = any(name in clause for clause in excluded for name in selected)
+    negated_department = (any(name in clause for clause in excluded for name in selected)
+                          or bool(re.search(r"科(?:以外|之外|除外|外(?!科))", text))
+                          or any(re.search(r"(?:除了?|排除|剔除|不包括|不含|不算|非)" + re.escape(name)
+                                           + r"|" + re.escape(name) + r"(?:以外|之外|除外)", text)
+                                 for name in selected))
     negated_metric = any(_find_metrics(clause) for clause in excluded)
     if negated_metric:
         metrics = []
@@ -407,9 +461,8 @@ def make_plan(query, today, previous=None, departments=()):
         grain = "year"
     elif re.search(r"按月|每月|各月|月度|趋势|走势|变化", text):
         grain = "month"
-    elif len(re.findall(r"(?:(?:\d{4})年)?\d{1,2}月(?![\d日号])", text)) == 2 and re.search(r"\d{1,2}月(?:和|与|以及|、)(?:\d{4}年)?\d{1,2}月", text):
-        grain = "month"
-    elif len(re.findall(r"(?<!\d)\d{4}-\d{1,2}(?![-\d])", text)) == 2 and re.search(r"\d{4}-\d{1,2}(?:和|与|以及|、)\d{4}-\d{1,2}", text):
+    elif (re.search(r"\d{1,2}月?" + _LIST + r"(?:\d{4}年)?\d{1,2}月", text)
+          or re.search(r"\d{4}-\d{1,2}" + _LIST + r"\d{4}-\d{1,2}", text)):
         grain = "month"
     elif previous and (pending or not date_specified):
         grain = previous.get("grain") if previous.get("grain") in ("day", "month", "year", "total") else "total"
@@ -418,7 +471,7 @@ def make_plan(query, today, previous=None, departments=()):
 
     if comparison == 'mom' and grain == 'total' and start and end and (start.year, start.month) != (end.year, end.month):
         grain = 'month'
-    ranking = bool(re.search(r"排名|排行|最高|最低|前\d+|前[一二三四五十]", text))
+    ranking = bool(re.search(r"排名|排行|最高|最低|" + _RANK_LIMIT, text))
     if pending and previous.get('ranking'):
         ranking = True
     by_department = bool(re.search(r"各科室|每个科室|按科室|分科室|科室对比|科室排名", text)) or len(selected) > 1 or ranking

@@ -115,6 +115,7 @@ def _chart(chart):
     # Preserve missing observations as gaps. No interpolation or zero filling.
     periods = sorted({str(p.get('period')) for p in points if isinstance(p, dict) and p.get('period') is not None})
     grouped = defaultdict(dict)
+    partial = set()
     for p in points:
         if not isinstance(p, dict) or p.get('period') is None:
             continue
@@ -125,7 +126,10 @@ def _chart(chart):
                 number = None
         except (ValueError, TypeError):
             number = None
-        grouped[str(p.get('department') or '全部')][str(p['period'])] = number
+        name, period = str(p.get('department') or '全部'), str(p['period'])
+        grouped[name][period] = number
+        if p.get('incomplete') and number is not None:
+            partial.add((name, period))
     valid = [v for group in grouped.values() for v in group.values() if v is not None]
     heading = f'<h3>{_text(title)}</h3>'
     if not valid or not periods:
@@ -157,10 +161,13 @@ def _chart(chart):
         segment = []
         for i, period in enumerate(periods):
             value = values.get(period)
-            if value is None:
+            # 覆盖不完整的合计仍可查阅，但不与前后完整期间相连。
+            if value is None or (name, period) in partial:
                 if len(segment) > 1:
                     svg.append(f'<polyline fill="none" stroke="{color}" stroke-width="2" points="{" ".join(segment)}"/>')
                 segment = []
+                if value is not None:
+                    svg.append(f'<circle cx="{x(i):.1f}" cy="{y(value):.1f}" r="3.5" fill="white" stroke="{color}" stroke-width="2"/>')
                 continue
             xp, yp = x(i), y(value)
             segment.append(f'{xp:.1f},{yp:.1f}')
@@ -174,9 +181,12 @@ def _chart(chart):
         for index, name in enumerate(sorted(grouped))
     )
     # Chart data remain readable even when SVG is inaccessible or colors repeat.
+    note = '缺失数据不连线。' + ('空心点仅含部分记录，不参与连线。' if partial else '')
     values_table = {'headers': ['时间', '科室', f'数值（{unit}）' if unit else '数值'],
-                    'rows': [[p.get('period'), p.get('department') or '全部', p.get('value')] for p in points if isinstance(p, dict)]}
-    return heading + '<div class="chart">' + ''.join(svg) + f'<p class="chart-caption">{legend}　单位：{_text(unit) if unit else "未提供"}。缺失数据不连线。</p></div>' + _table(values_table, '（图表明细）')
+                    'rows': [[p.get('period'), p.get('department') or '全部',
+                              f"{p['value']}（部分）" if p.get('incomplete') and p.get('value') is not None else p.get('value')]
+                             for p in points if isinstance(p, dict)]}
+    return heading + '<div class="chart">' + ''.join(svg) + f'<p class="chart-caption">{legend}　单位：{_text(unit) if unit else "未提供"}。{note}</p></div>' + _table(values_table, '（图表明细）')
 
 
 def render_html(runs):
