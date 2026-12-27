@@ -7,7 +7,9 @@ from flask import current_app
 
 from . import react_gateway
 from .analysis_experts import AGENTS, amount, comparison_window
+from .analysis_operations import ADDITIVE, quality_observation
 from .analysis_sources import read_sources
+from .analysis_specialists import Specialists
 from .metrics import METRICS, MetricError, query_metric
 from .safe_query import SourceChanged, investigation_reads
 
@@ -21,7 +23,6 @@ _RELATED = {
     'profit': ('expenses',), 'expenses': ('profit',),
     'drg_cost': ('drg_cases', 'cmi'), 'drg_cases': ('drg_cost', 'cmi'), 'cmi': ('drg_cases',),
 }
-_ADDITIVE = {'revenue', 'outpatient', 'visits', 'surgeries', 'admissions', 'drg_cases', 'drg_cost'}
 _FAILURES = {'unavailable': '本机模型不可用', 'invalid': '模型未返回有效的新动作',
              'timeout': '调查时间已用完', 'changed': '调查期间数据源发生变更'}
 
@@ -47,6 +48,7 @@ def check_premise(plan, facts, answer):
     down = plan['direction'] == 'down'
     if (down and fact['current'] >= fact['prior']) or (not down and fact['current'] <= fact['prior']):
         notice = f"核算结果不支持{METRICS[key]['label']}{'下降' if down else '上升'}的前提，不能按该假设归因。"
+        answer['premise_conflict'] = notice
         answer['lines'].append(notice)
         return notice
     return ''
@@ -63,7 +65,9 @@ def _tool_menu(plan, facts, scope, knowledge, used):
             actions['coverage:' + key] = '核对' + label + '两期有记录的天数，检查数据覆盖'
         if not fact or not fact['comparable']:
             continue
-        if plan.get('allow_breakdown', True) and key in _ADDITIVE and len(plan['departments']) != 1:
+        if key != 'performance' and not plan['departments'] and plan.get('allow_breakdown', True) and plan.get('allow_related', True):
+            actions['quality:' + key] = '核对' + label + '源表的月份覆盖、重复与时效'
+        if plan.get('allow_breakdown', True) and key in ADDITIVE and len(plan['departments']) != 1:
             actions['breakdown:' + key] = '分科室核对' + label + '的变化额'
         if key == 'performance':
             actions['target:performance'] = '核对门诊实际量与月目标各自的变化'
@@ -130,6 +134,8 @@ def _cross_check(conn, key, plan, answer, step, focus):
     if focus:
         narrowed['departments'] = [focus['department']]
     evidence = AGENTS[key].run(conn, key, narrowed, sub, step)
+    answer.setdefault('checks', []).append(dict(metric=key, departments=narrowed['departments'],
+                                               observation=evidence, citations=sub['citations']))
     label = METRICS[key]['label']
     prefix = ('补查' + focus['department'] if focus else '原范围补查') + ' · '
     for table in sub['tables'] + sub['charts']:
@@ -166,6 +172,8 @@ def _execute(action, read, plan, owner, answer, step, guard, scope):
     if tool == 'knowledge':
         return _knowledge(owner, key, answer, guard)
     with read() as conn:
+        if tool == 'quality':
+            return quality_observation(conn, plan, key, answer, current_app.config['ANALYSIS_TODAY'] or date.today())
         if tool == 'coverage':
             return _coverage(conn, plan, key, answer)
         if tool == 'target':
@@ -177,17 +185,16 @@ def _execute(action, read, plan, owner, answer, step, guard, scope):
     raise react_gateway.DecisionError('invalid')
 
 
-def investigate(payload, owner, plan, initial, step, cancelled, guard, measure):
+def investigate(payload, owner, plan, initial, step, cancelled, guard, measure, runtime):
     """先核算必答项目，再由模型根据观察选下一步。失败时丢弃未验证的临时结果。"""
     config = current_app.config
-    model = config['ANALYSIS_REACT_MODEL'] or config.get('ANALYSIS_OLLAMA_MODEL') or 'qwen3.8:27b-fast'
-    deadline = time.monotonic() + config['ANALYSIS_REACT_SECONDS']
+    deadline = runtime.deadline
     question = payload['message']
     use_knowledge = payload.get('knowledge_settings', {}).get('enabled') is True
     plan = dict(plan, investigate=True, _defer=True)
     work = deepcopy(initial)
     trace, used, scope = [], set(), {}
-    limits = config['ANALYSIS_REACT_ROUNDS']
+    limits = runtime.remaining
     rounds = invalid = 0
     timed_out = False
     reason = '已到调查轮次上限，以下仅列出已取得的证据。'
@@ -201,23 +208,42 @@ def investigate(payload, owner, plan, initial, step, cancelled, guard, measure):
                 trace.append(dict(action='primary:' + key, label='核对' + METRICS[key]['label'],
                                   observation=_summary(key, fact)))
             mismatch = check_premise(plan, facts, work)
+            specialists = Specialists(facts, runtime.assist and payload.get('react_mode') == 'deep'
+                                       and not mismatch)
+            replay, stale = runtime.progress.begin(plan, work)
+            replayed = 0
+            if stale:
+                step('数据或证据发生变化，重新调查')
             while rounds < limits:
                 guard()
                 menu = _tool_menu(plan, facts, scope, use_knowledge, used)
-                if len(menu) == 1:
+                if mismatch:
+                    menu = {'finish': menu['finish']}
+                elif runtime.assist and 2 <= len(facts) <= 4 and all(facts.values()):
+                    menu['ask_metric'] = '各指标的变化或证据不同且主次不明时，询问用户要继续调查哪一项'
+                elif len(menu) == 1:
                     reason = '当前范围内已无其他可用的核查工具。'
                     break
                 rounds += 1
-                step(f'第 {rounds} 轮 · 根据已核算结果选择下一步')
+                runtime.remaining -= 1
                 state = dict(question=question[:1000],
                              start=plan['start'], end=plan['end'], baseline=comparison_window(plan),
                              observations=[dict(action=item['action'], observation=item['observation'])
                                            for item in trace], premise=mismatch,
                              remaining=limits - rounds)
+                skill, menu = specialists.assign(state, menu, trace)
+                prefix = skill.name + ' · ' if skill else ''
+                saved = replay.pop(0) if replay else None
+                if (not isinstance(saved, list) or len(saved) != 2 or
+                        not isinstance(saved[0], str) or saved[0] in ('finish', 'ask_metric') or saved[0] not in menu):
+                    saved = None
+                    replay.clear()
+                step(f'第 {rounds} 轮 · ' + prefix + ('重新核验上次调查动作' if saved else '根据已核算结果选择下一步'))
                 if feedback:
                     state['feedback'] = feedback
                 try:
-                    action = react_gateway.choose_action(model, state, menu, deadline, cancelled)
+                    action = saved[0] if saved else runtime.call(prefix + '选择调查动作',
+                                                                react_gateway.choose_action, state, menu)
                     if time.monotonic() >= deadline:
                         raise react_gateway.DecisionError('timeout')
                     if not isinstance(action, str) or action not in menu:
@@ -244,17 +270,41 @@ def investigate(payload, owner, plan, initial, step, cancelled, guard, measure):
                 if action == 'finish':
                     reason = '模型根据当前证据结束调查。' if used else '模型选择结束，未追加核查。'
                     break
+                if action == 'ask_metric':
+                    reason = '已分别核算各项指标，请选择要继续调查的指标，或重新说明问题。'
+                    work['clarification_options'] = ['继续调查' + METRICS[key]['label'] for key in facts]
+                    work['lines'].append(reason)
+                    trace.append(dict(action=action, label='确认调查重点', observation=reason))
+                    break
                 feedback = ''
-                used.add(action)
-                step(f'第 {rounds} 轮 · {menu[action]}')
+                if skill:
+                    specialists.record(skill, action)
+                    work['delegations'] = specialists.completed
+                step(f'第 {rounds} 轮 · {prefix}{menu[action]}')
                 try:
-                    observation = _execute(action, read, plan, owner, work, step, guard, scope)
+                    if action == 'return':
+                        observation = '子任务已交回主调查，本轮没有追加核查。'
+                    else:
+                        used.add(action)
+                        observation = _execute(action, read, plan, owner, work, step, guard, scope)
                 except MetricError:
+                    tool, key = action.split(':')
+                    if tool in ('focus', 'metric'):
+                        work.setdefault('checks', []).append(dict(metric=key, observation=None, citations=[],
+                            departments=[scope['department']] if tool == 'focus' else plan['departments']))
                     observation = '缺少可核验的补充数据，可以改用其他工具。'
                     work['warnings'].append(menu[action] + '未能完成，未据此作出判断。')
                 if time.monotonic() >= deadline:
                     raise react_gateway.DecisionError('timeout')
-                trace.append(dict(action=action, label=menu[action], observation=observation))
+                trace.append(dict(action=action, label=prefix + menu[action], observation=observation,
+                                  role=skill.name if skill else '主调查'))
+                stamped = runtime.progress.remember(action, work)
+                if saved:
+                    if stamped == saved:
+                        replayed += 1
+                    else:
+                        replay.clear()
+                        stale = True
             else:
                 work['warnings'].append(reason)
             guard()
@@ -265,7 +315,11 @@ def investigate(payload, owner, plan, initial, step, cancelled, guard, measure):
                 pass
             if rounds == 0:
                 work['warnings'].append(reason)
-            work['react'] = dict(mode='model' if rounds else 'fallback', rounds=rounds,
+            if stale:
+                work['warnings'].append('恢复时数据或证据已变化，已重新核算并放弃原有后续动作。')
+            if replayed:
+                work['warnings'].append(f'已重新核验并恢复 {replayed} 项调查动作。')
+            work['react'] = dict(restored=replayed, mode='model' if rounds else 'fallback', rounds=rounds,
                                  reason=reason, trace=trace)
             return work
     except (SourceChanged, react_gateway.DecisionError) as error:

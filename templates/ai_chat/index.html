@@ -32,6 +32,7 @@
       <div class="analysis-suggestions" aria-label="示例问题">
         <button type="button" data-suggestion="分析最近三个月各科室的门诊量趋势">分析近三个月门诊量</button>
         <button type="button" data-suggestion="对比今年和去年每月收入">比较今年与去年收入</button>
+        <button type="button" data-suggestion="为什么上个月全院收入环比下降？">调查收入变化</button>
       </div>
     </div>
   </div>
@@ -47,7 +48,7 @@
           <option value="deep" {% if not config.ANALYSIS_REACT_ENABLED %}disabled{% endif %}>深入调查{% if not config.ANALYSIS_REACT_ENABLED %}（尚未启用）{% endif %}</option>
           <option value="off">仅查数</option>
         </select>
-        <p id="react-mode-help">{% if config.ANALYSIS_REACT_ENABLED %}自动判断时，问原因会启动本机调查。模型接收问题和核算摘要，不读取附件。{% else %}本机调查尚未启用。{% endif %}{% if config.ANALYSIS_MODEL_ENABLED and not config.ANALYSIS_OLLAMA_MODEL %}自动判断时，无法识别指标的问题可能发送给外部模型。{% endif %}仅查数不调用模型。</p>
+        <p id="react-mode-help">{% if config.ANALYSIS_REACT_ENABLED %}自动判断可组合查数或调查，并按需使用本机模型。模型不可用时会提示并采用固定流程。模型接收问题和核算摘要，不读取附件。{% else %}本机调查尚未启用。{% endif %}{% if config.ANALYSIS_MODEL_ENABLED and not config.ANALYSIS_OLLAMA_MODEL %}自动判断时，无法识别指标的问题可能发送给外部模型。{% endif %}仅查数不调用模型。</p>
       </div>
       <div class="analysis-compose-actions">
         <div class="analysis-context-actions">

@@ -103,6 +103,30 @@ class ReportTests(unittest.TestCase):
             self.assertIn('缺少成本数据', text)
             self.assertGreaterEqual(text.count('科室'), 2)
 
+    def test_pdf_warning_block_stays_together_when_it_fits_a_page(self):
+        run = {'status': 'completed', 'query': '核查指标',
+               'answer': '\n'.join(f'分析结果第 {i} 行' for i in range(23)),
+               'warnings': [f'注意事项第 {i} 条，请核对数据完整性。' for i in range(1, 5)]}
+        data, _, _ = report.render_report([run])
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / 'report.pdf'
+            path.write_bytes(data)
+            pages = subprocess.check_output(['pdftotext', '-layout', str(path), '-'], text=True).split('\f')
+        warning_page = next(page for page in pages if '注意事项第 1 条' in page)
+        for warning in run['warnings']:
+            self.assertIn(warning, warning_page)
+
+    def test_pdf_warning_block_can_span_pages_when_taller_than_a_page(self):
+        warnings = [f'核查标记{i:03d}：请核对数据完整性。' for i in range(100)]
+        data, _, _ = report.render_report([{'status': 'completed', 'warnings': warnings}])
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / 'report.pdf'
+            path.write_bytes(data)
+            pages = subprocess.check_output(['pdftotext', '-layout', str(path), '-'], text=True).split('\f')
+        self.assertGreater(sum('核查标记' in page for page in pages), 1)
+        for i in range(100):
+            self.assertEqual(sum(page.count(f'核查标记{i:03d}') for page in pages), 1)
+
     def test_invalid_format(self):
         with self.assertRaises(ValueError):
             report.render_report([], 'docx')

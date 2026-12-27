@@ -45,7 +45,7 @@ p { margin: 2mm 0; white-space: pre-wrap; }
 .investigation, .sources { break-inside: avoid; }
 .status { display: inline-block; color: #355c50; padding: 1mm 2mm; background: #e8f1ed; border-radius: 2mm; font-size: 9pt; }
 .question { font-weight: 600; padding: 3mm 4mm; border-left: 2px solid #4e8a78; background: #f1f6f3; }
-.warning { border-left: 2px solid #bb8745; padding: 2mm 4mm; background: #fdf7ed; margin: 3mm 0; }
+.warning { border-left: 2px solid #bb8745; padding: 2mm 4mm; background: #fdf7ed; margin: 3mm 0; break-inside: avoid; }
 ul { padding-left: 5mm; margin: 2mm 0; }
 li { margin: 1mm 0; }
 table { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 2mm 0 4mm; font-size: 8.5pt; }
@@ -189,6 +189,118 @@ def _chart(chart):
     return heading + '<div class="chart">' + ''.join(svg) + f'<p class="chart-caption">{legend}　单位：{_text(unit) if unit else "未提供"}。{note}</p></div>' + _table(values_table, '（图表明细）')
 
 
+def _evidence(result):
+    """展示会话保存的证据，兼容旧记录。"""
+    mapping = result.get('evidence')
+    if not isinstance(mapping, dict) or not isinstance(mapping.get('items'), list):
+        return ''
+    items = [item for item in mapping['items'] if isinstance(item, dict)]
+    if not items:
+        return ''
+    rows, groups = [], {}
+    for item in items:
+        period = item.get('period') if isinstance(item.get('period'), dict) else {}
+        departments = item.get('departments') if isinstance(item.get('departments'), list) else []
+        scope = '、'.join(str(value) for value in departments) if departments else '全院'
+        span = f"{period.get('start') or '未提供'}\n至 {period.get('end') or '未提供'}"
+        identifier = item.get('id') or '未编号'
+        value, unit = item.get('value'), item.get('unit') or ''
+        if unit == '%' and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            formatted = format(value, '.6g')
+        else:
+            formatted = str(value) if value is not None else '缺失'
+        comparison = item.get('comparison')
+        if item.get('role') == 'change_rank' and isinstance(comparison, dict):
+            formatted = (f"{formatted}{unit}\n本期 {comparison.get('current')}{unit}"
+                         f"\n对照 {comparison.get('prior')}")
+        rows.append([identifier, item.get('label') or '未提供', scope, span,
+                     formatted + unit, item.get('metric_version') or '未记录'])
+        citations = item.get('citations') if isinstance(item.get('citations'), list) else []
+        components = item.get('components')
+        # 排名中各科室通常共享同一来源，将详情归组保留逐行映射。
+        comparison_group = comparison
+        if item.get('role') == 'change_rank' and isinstance(comparison, dict):
+            comparison_group = {'period': comparison.get('period'), 'citations': comparison.get('citations'),
+                                'comparable': comparison.get('comparable')}
+        group_key = (str(item.get('label')), str(item.get('definition')), str(item.get('verification')),
+                     tuple(str(c) for c in citations), str(components),
+                     str(comparison_group))
+        if group_key not in groups:
+            groups[group_key] = {'item': item, 'identifiers': []}
+        groups[group_key]['identifiers'].append(identifier)
+    details = []
+    for group in groups.values():
+        item, identifiers = group['item'], group['identifiers']
+        title = str(identifiers[0]) if len(identifiers) == 1 else f'{identifiers[0]} 等 {len(identifiers)} 项'
+        details.append(f'<h3>证据 {_text(title)} · {_text(item.get("label") or "未提供")}</h3>')
+        if item.get('definition'):
+            details.append('<p>' + _text(item['definition']) + '</p>')
+        if item.get('verification'):
+            details.append('<p class="note">' + _text(item['verification']) + '</p>')
+        citations = item.get('citations')
+        if isinstance(citations, list) and citations:
+            details.append('<p>来源引用</p>' + _items(citations))
+        else:
+            details.append('<p class="note">未取得对应来源引用。</p>')
+        comparison = item.get('comparison')
+        if isinstance(comparison, dict) and comparison.get('comparable'):
+            prior = comparison.get('period') if isinstance(comparison.get('period'), dict) else {}
+            if item.get('role') == 'change_rank' and len(identifiers) > 1:
+                details.append('<p>对照期 ' + _text(prior.get('start')) + ' 至 ' + _text(prior.get('end'))
+                               + '，各科室两期数值和变化额见上表。</p>')
+            else:
+                details.append('<p>对照期 ' + _text(prior.get('start')) + ' 至 ' + _text(prior.get('end'))
+                               + '，数值 ' + _text(comparison.get('prior')) + _text(item.get('unit') or '') + '。</p>')
+            if item.get('role') == 'change_rank' and len(identifiers) == 1:
+                details.append('<p>本期数值 ' + _text(comparison.get('current'))
+                               + _text(item.get('unit') or '') + '。</p>')
+            baseline_sources = comparison.get('citations')
+            if isinstance(baseline_sources, list) and baseline_sources:
+                details.append('<p>对照期来源</p>' + _items(baseline_sources))
+            else:
+                details.append('<p class="note">未取得对照期来源引用。</p>')
+        components = item.get('components')
+        if isinstance(components, list) and components:
+            component_rows = []
+            for component in components:
+                if not isinstance(component, dict):
+                    continue
+                sources = component.get('citations')
+                component_rows.append([component.get('label'), component.get('value'),
+                                       component.get('unit'),
+                                       '；'.join(str(x) for x in sources) if isinstance(sources, list) and sources else '未取得'])
+            if component_rows:
+                details.append(_table({'title': '分子与分母', 'headers': ['项目', '数值', '单位', '来源引用'],
+                                       'rows': component_rows}, ''))
+    table = {'title': '数值与来源索引', 'headers': ['编号', '指标', '范围', '期间', '数值', '口径版本'], 'rows': rows}
+    return '<div class="sources"><h3>证据索引</h3>' + _table(table, '') + ''.join(details) + '</div>'
+
+
+def _synthesis(result):
+    synthesis = result.get('synthesis')
+    if not isinstance(synthesis, dict):
+        return ''
+    sections = (
+        ('findings', '核心发现'), ('evidence', '依据'), ('hypotheses', '待验证解释'),
+        ('counterevidence', '反向证据'), ('limitations', '局限'), ('recommendations', '建议'),
+    )
+    output = []
+    for key, label in sections:
+        entries = synthesis.get(key)
+        if not isinstance(entries, list):
+            continue
+        lines = []
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get('text'), str):
+                continue
+            identifiers = item.get('evidence_ids')
+            suffix = '（' + '、'.join(str(x) for x in identifiers) + '）' if isinstance(identifiers, list) and identifiers else ''
+            lines.append(item['text'] + suffix)
+        if lines:
+            output.append('<h3>' + _text(label) + '</h3>' + _items(lines))
+    return '<div class="investigation"><h3>综合分析</h3>' + ''.join(output) + '</div>' if output else ''
+
+
 def render_html(runs):
     if not isinstance(runs, list):
         raise ValueError('报告内容格式错误')
@@ -219,6 +331,8 @@ def render_html(runs):
         parts.append('<h3>分析结果</h3><p>' + _text(answer) + '</p>')
         if run.get('warnings'):
             parts.append('<div class="warning"><strong>注意事项</strong>' + _items(run['warnings']) + '</div>')
+        parts.append(_synthesis(run))
+        parts.append(_evidence(run))
         investigation = run.get('react') or {}
         if investigation.get('trace'):
             parts.append('<div class="investigation"><h3>调查记录</h3>')
@@ -227,7 +341,19 @@ def render_html(runs):
         elif run.get('steps'):
             parts.append('<h3>分析过程</h3>' + _items(run['steps']))
         if run.get('citations'):
-            parts.append('<div class="sources"><h3>数据来源与依据</h3>' + _items(run['citations']) + '</div>')
+            mapping = run.get('evidence')
+            mapped = set()
+            if isinstance(mapping, dict) and isinstance(mapping.get('items'), list):
+                for item in mapping['items']:
+                    if isinstance(item, dict) and isinstance(item.get('citations'), list):
+                        mapped.update(value for value in item['citations'] if isinstance(value, str))
+                    if isinstance(item, dict) and isinstance(item.get('comparison'), dict):
+                        baseline = item['comparison'].get('citations')
+                        if isinstance(baseline, list):
+                            mapped.update(value for value in baseline if isinstance(value, str))
+            other_citations = [value for value in run['citations'] if not isinstance(value, str) or value not in mapped]
+            if other_citations:
+                parts.append('<div class="sources"><h3>其他数据来源与依据</h3>' + _items(other_citations) + '</div>')
         for i, table in enumerate(run.get('tables') or [], 1):
             if isinstance(table, dict):
                 parts.append(_table(table, i))

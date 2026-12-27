@@ -89,6 +89,7 @@
     $('#knowledge-enabled').disabled = busy;
     fileInput.disabled = busy;
     filesList.querySelectorAll('button').forEach((item) => { item.disabled = busy; });
+    messages.querySelectorAll('.analysis-clarification button').forEach((item) => { item.disabled = busy; });
     $('#new-chat').disabled = sending || uploading;
     $('#history-button').disabled = sending || uploading;
   }
@@ -111,6 +112,102 @@
     const list = node('ul', className);
     values.forEach((value) => list.appendChild(node('li', '', value)));
     parent.appendChild(list);
+  }
+
+  function addSynthesis(parent, synthesis, answer, warnings) {
+    if (!synthesis || typeof synthesis !== 'object') return;
+    const section = node('section', 'analysis-synthesis');
+    const alreadyShown = new Set([...(Array.isArray(warnings) ? warnings : []), ...String(answer || '').split('\n')]);
+    const sections = [
+      ['counterevidence', '需要注意的反向依据'],
+      ['hypotheses', '待核查的解释'],
+      ['recommendations', '建议下一步'],
+      ['limitations', '分析局限']
+    ];
+    sections.forEach(([key, title]) => {
+      const rows = Array.isArray(synthesis[key]) ? synthesis[key] : [];
+      const entries = rows.filter((item) => item && typeof item.text === 'string' && item.text.trim() && !alreadyShown.has(item.text));
+      if (!entries.length) return;
+      section.appendChild(node('h4', '', title));
+      const list = node('ul');
+      entries.forEach((item) => {
+        if (alreadyShown.has(item.text)) return;
+        alreadyShown.add(item.text);
+        const entry = node('li', '', item.text);
+        const ids = Array.isArray(item.evidence_ids) ? item.evidence_ids.filter((id) => typeof id === 'string' && /^E\d+$/.test(id)) : [];
+        if (ids.length) entry.appendChild(node('span', 'analysis-evidence-ref', `（依据 ${ids.join('、')}）`));
+        list.appendChild(entry);
+      });
+      section.appendChild(list);
+    });
+    if (section.childElementCount) parent.appendChild(section);
+  }
+
+  function addEvidenceIndex(parent, evidence) {
+    const items = Array.isArray(evidence?.items) ? evidence.items.filter((item) => item && typeof item === 'object') : [];
+    if (!items.length) return;
+    const index = node('section', 'analysis-evidence-index');
+    index.appendChild(node('h4', '', '指标与来源'));
+    const list = node('ol');
+    items.forEach((item) => {
+      const row = node('li');
+      const name = [item.id, item.role === 'check' ? '补查' : '', item.label].filter((part) => typeof part === 'string' && part).join(' · ');
+      row.appendChild(node('strong', '', name || '指标'));
+      const scope = Array.isArray(item.departments) && item.departments.length ? item.departments.join('、') : '全院';
+      const period = item.period && typeof item.period === 'object' ? [item.period.start, item.period.end].filter(Boolean).join(' 至 ') : '';
+      const value = item.value === null || item.value === undefined ? '未取得数值' : `${displayValue(item.value)}${item.unit || ''}`;
+      row.appendChild(node('p', '', [scope, period, value].filter(Boolean).join(' · ')));
+      if (item.comparison && typeof item.comparison === 'object') {
+        const comparison = item.comparison;
+        if (item.role === 'change_rank' && typeof comparison.current === 'number') {
+          row.appendChild(node('p', '', `本期数值 · ${displayValue(comparison.current)}${item.unit || ''}`));
+        }
+        const baseline = comparison.period && typeof comparison.period === 'object'
+          ? [comparison.period.start, comparison.period.end].filter(Boolean).join(' 至 ') : '';
+        const prior = comparison.comparable && comparison.prior !== null && comparison.prior !== undefined
+          ? `${displayValue(comparison.prior)}${item.unit || ''}` : '数据不足，未判断变化';
+        row.appendChild(node('p', '', ['对照期', baseline, prior].filter(Boolean).join(' · ')));
+        addList(row, 'analysis-citations', Array.isArray(comparison.citations) ? comparison.citations.filter((value) => typeof value === 'string') : []);
+      }
+      if (item.definition) row.appendChild(node('p', '', `口径：${item.definition}${item.metric_version ? `（版本 ${item.metric_version}）` : ''}`));
+      else if (item.metric_version) row.appendChild(node('p', '', `口径版本：${item.metric_version}`));
+      if (Array.isArray(item.components)) {
+        const components = item.components.filter((part) => part && typeof part.label === 'string')
+          .map((part) => `${part.label} ${displayValue(part.value)}${part.unit || ''}`);
+        if (components.length) row.appendChild(node('p', '', components.join(' · ')));
+      }
+      if (typeof item.verification === 'string') row.appendChild(node('p', '', item.verification));
+      addList(row, 'analysis-citations', Array.isArray(item.citations) ? item.citations.filter((value) => typeof value === 'string') : []);
+      list.appendChild(row);
+    });
+    index.appendChild(list);
+    parent.appendChild(index);
+  }
+
+  function addRuntime(parent, runtime) {
+    if (!runtime || typeof runtime !== 'object') return;
+    const events = Array.isArray(runtime.events) ? runtime.events.filter((item) => item && typeof item === 'object') : [];
+    const number = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+    const parts = [];
+    if (number(runtime.elapsed_ms)) parts.push(`耗时 ${(runtime.elapsed_ms / 1000).toFixed(1)} 秒`);
+    if (number(runtime.model_calls)) parts.push(`模型调用 ${runtime.model_calls} 次`);
+    if (number(runtime.input_tokens)) parts.push(`输入 ${runtime.input_tokens} token`);
+    if (number(runtime.output_tokens)) parts.push(`输出 ${runtime.output_tokens} token`);
+    if (!parts.length && !events.length) return;
+    const section = node('section', 'analysis-runtime');
+    section.appendChild(node('h4', '', '运行记录'));
+    if (parts.length) section.appendChild(node('p', '', parts.join(' · ')));
+    const states = {ok:'完成', unavailable:'不可用', invalid:'结果无效', timeout:'超时', cancelled:'已停止'};
+    const lines = events.map((event) => {
+      const detail = [typeof event.label === 'string' ? event.label : '处理步骤'];
+      if (states[event.status]) detail.push(states[event.status]);
+      if (number(event.elapsed_ms)) detail.push(`${(event.elapsed_ms / 1000).toFixed(1)} 秒`);
+      if (number(event.input_tokens)) detail.push(`输入 ${event.input_tokens} token`);
+      if (number(event.output_tokens)) detail.push(`输出 ${event.output_tokens} token`);
+      return detail.join(' · ');
+    });
+    addList(section, 'analysis-runtime-events', lines);
+    parent.appendChild(section);
   }
 
   function addTable(parent, data, defaultTitle) {
@@ -213,11 +310,28 @@
     content.appendChild(node('p', 'analysis-message-text', mainText));
     addList(content, 'analysis-steps', runningStatuses.has(run.status) ? run.steps : []);
     addList(content, 'analysis-warnings', run.warnings);
+    addSynthesis(content, run.synthesis, mainText, run.warnings);
+    if (run.status === 'needs_input' && Array.isArray(run.clarification_options)) {
+      const options = run.clarification_options.filter((option) => typeof option === 'string' && option.trim());
+      if (options.length) {
+        const group = node('div', 'analysis-clarification');
+        group.appendChild(node('p', '', '选择一项后可修改，再发送确认。'));
+        options.forEach((option) => {
+          const choice = button(option, () => {
+            input.value = input.value.trim() ? `${input.value.trim()}，${option}` : option;
+            input.focus();
+          });
+          choice.disabled = sending || Boolean(activeRun) || uploading;
+          group.appendChild(choice);
+        });
+        content.appendChild(group);
+      }
+    }
     (Array.isArray(run.charts) ? run.charts : []).forEach((chart) => addChart(content, chart));
     const tables = Array.isArray(run.tables) ? run.tables : [];
     const citations = Array.isArray(run.citations) ? run.citations : [];
     const trace = Array.isArray(run.react?.trace) ? run.react.trace.filter(item => item && typeof item === 'object') : [];
-    if (tables.length || citations.length || trace.length || run.react?.reason || (Array.isArray(run.steps) && run.steps.length && !runningStatuses.has(run.status))) {
+    if (tables.length || citations.length || trace.length || run.react?.reason || run.evidence?.items?.length || run.runtime || (Array.isArray(run.steps) && run.steps.length && !runningStatuses.has(run.status))) {
       const details = node('details', 'analysis-evidence');
       details.appendChild(node('summary', '', '查看分析依据'));
       if (trace.length) {
@@ -233,6 +347,8 @@
         addList(details, 'analysis-steps', run.steps);
       }
       if (run.react?.reason) details.appendChild(node('p', 'analysis-form-status', run.react.reason));
+      addEvidenceIndex(details, run.evidence);
+      addRuntime(details, run.runtime);
       addList(details, 'analysis-citations', citations);
       tables.forEach((table) => addTable(details, table));
       content.appendChild(details);

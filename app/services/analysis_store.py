@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from hashlib import sha256
 import json
 import sqlite3
 import time
@@ -53,6 +54,10 @@ class AnalysisStore:
                 CREATE INDEX IF NOT EXISTS history ON runs(owner,chat);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(owner,chat)
                     WHERE status IN ('queued','running');
+                CREATE TABLE IF NOT EXISTS investigation_checkpoints(
+                    run_id TEXT PRIMARY KEY, owner INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL, checkpoint TEXT NOT NULL,
+                    updated TEXT NOT NULL);
             """)
 
     @contextmanager
@@ -150,10 +155,88 @@ class AnalysisStore:
     def advance(self, row, status, steps, result=None):
         # 比较 attempt 避免已停止的旧执行覆盖重新提交后的状态。
         with self.connection(True) as db:
-            return bool(db.execute("""UPDATE runs SET status=?,updated=?,lease=?,steps=?,result=?
-                WHERE id=? AND owner=? AND attempt=? AND status=?""",
+            changed = bool(db.execute("""UPDATE runs SET status=?,updated=?,lease=?,steps=?,result=?
+                WHERE id=? AND owner=? AND attempt=? AND status=?
+                AND (status='queued' OR lease>=?)""",
                 (status, timestamp(), time.time()+LEASE, encode(steps), encode(result or {}),
-                 row['id'], row['owner'], row['attempt'], 'queued' if not steps and status=='running' else 'running')).rowcount)
+                 row['id'], row['owner'], row['attempt'], 'queued' if not steps and status=='running' else 'running',
+                 time.time())).rowcount)
+            if changed and status in ('completed', 'no_data', 'needs_input'):
+                db.execute('DELETE FROM investigation_checkpoints WHERE run_id=? AND owner=?',
+                           (row['id'], row['owner']))
+            return changed
+
+    def checkpoint(self, row):
+        """Only a claimed execution can read its own checkpoint for validation and replay."""
+        with self.connection() as db:
+            saved = db.execute("""SELECT c.checkpoint,c.payload_digest,r.payload
+                FROM investigation_checkpoints AS c JOIN runs AS r
+                ON r.id=c.run_id AND r.owner=c.owner
+                WHERE r.id=? AND r.owner=? AND r.attempt=? AND r.status='running' AND r.lease>=?""",
+                (row['id'], row['owner'], row['attempt'], time.time())).fetchone()
+        if not saved or saved['payload_digest'] != sha256(saved['payload'].encode()).hexdigest():
+            return None
+        try:
+            value = json.loads(saved['checkpoint'])
+        except (ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def save_checkpoint(self, row, data):
+        """Persist a bounded internal checkpoint if this attempt is still running."""
+        if not isinstance(data, dict):
+            raise ValueError('调查进度格式无效。')
+        try:
+            payload = encode(data)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError('调查进度格式无效。') from None
+        if len(payload.encode('utf-8')) > 65536:
+            raise ValueError('调查进度超过大小限制。')
+        with self.connection(True) as db:
+            current = db.execute("""SELECT payload FROM runs WHERE id=? AND owner=?
+                AND attempt=? AND status='running' AND lease>=?""",
+                (row['id'], row['owner'], row['attempt'], time.time())).fetchone()
+            if not current:
+                return False
+            digest = sha256(current['payload'].encode()).hexdigest()
+            db.execute("""INSERT INTO investigation_checkpoints(run_id,owner,payload_digest,checkpoint,updated)
+                VALUES(?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET
+                owner=excluded.owner,payload_digest=excluded.payload_digest,
+                checkpoint=excluded.checkpoint,updated=excluded.updated""",
+                (row['id'], row['owner'], digest, payload, timestamp()))
+            db.execute('UPDATE runs SET lease=? WHERE id=? AND owner=? AND attempt=?',
+                       (time.time()+LEASE, row['id'], row['owner'], row['attempt']))
+            return True
+
+    def clear_checkpoint(self, row):
+        """Clear only for the active attempt, so a stale worker cannot erase newer progress."""
+        with self.connection(True) as db:
+            db.execute("""DELETE FROM investigation_checkpoints WHERE run_id=? AND owner=?
+                AND EXISTS (SELECT 1 FROM runs WHERE id=? AND owner=? AND attempt=? AND status='running')""",
+                (row['id'], row['owner'], row['id'], row['owner'], row['attempt']))
+
+    def context_history(self, owner, key):
+        """Return verified plans after the most recent negative feedback in this conversation."""
+        with self.connection() as db:
+            row = self._row(db, owner, key)
+            rows = db.execute("""SELECT result,feedback,status FROM runs WHERE owner=? AND chat=?
+                AND parent IS NULL AND rowid < (SELECT rowid FROM runs WHERE id=?)
+                ORDER BY rowid DESC""", (owner, row['chat'], key))
+            plans = []
+            for prior in rows:
+                if prior['feedback'] == 'incorrect':
+                    break
+                if prior['status'] != 'completed':
+                    continue
+                try:
+                    plan = json.loads(prior['result']).get('plan')
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                if isinstance(plan, dict) and not plan.get('clarification'):
+                    plans.append(plan)
+                if len(plans) == 6:
+                    break
+        return list(reversed(plans))
 
     def context(self, owner, key):
         with self.connection() as db:
@@ -188,6 +271,8 @@ class AnalysisStore:
                 raise LookupError('未找到对话。')
             if any(row['status'] in ACTIVE for row in rows):
                 raise Conflict('请先停止正在运行的任务。')
+            db.execute('DELETE FROM investigation_checkpoints WHERE owner=? AND run_id IN '
+                       '(SELECT id FROM runs WHERE owner=? AND chat=?)', (owner,owner,chat))
             db.execute('DELETE FROM runs WHERE owner=? AND chat=?', (owner,chat))
             files = {f for row in rows for f in json.loads(row['payload']).get('attachments', [])}
             return files - {f for r, in db.execute('SELECT payload FROM runs WHERE owner=?',(owner,))

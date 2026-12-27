@@ -349,7 +349,7 @@ def make_plan(query, today, previous=None, departments=()):
     # 先识别否定范围，避免“不要查门诊量”让门诊量进入主查询。
     # 只在本分句识别限制，不把后面明确提出的需求误判为否定。
     excluded = re.findall(
-        r"(?:不需要|不要|不用|不想|无需|不必|不再|禁止|不得|别|不(?=查|看|分析|统计|核对|比较|调查|涉及|关联|按|分|拆|细分))"
+        r"(?:不需要|不要|不用|不想|无需|不必|不再|禁止|不得|(?<!分)别|不(?=查|看|分析|统计|核对|比较|调查|涉及|关联|按|分|拆|细分))"
         r"([^，,。；;！？?!]*)", text)
     negated_department = (any(name in clause for clause in excluded for name in selected)
                           or bool(re.search(r"科(?:以外|之外|除外|外(?!科))", text))
@@ -364,6 +364,16 @@ def make_plan(query, today, previous=None, departments=()):
     explicit_metrics = list(metrics)
     start, end, date_specified, date_error = _dates(text, today)
     followup = _is_followup(text, date_specified, explicit_metrics, selected)
+    no_investigation = r'(?:不需要|不要|不用|不再|不必|无需|不)(?:再)?(?:调查|分析|追查|解释|归因|看原因|查原因)(?:原因)?'
+    denies_investigation = bool(re.search(no_investigation, text))
+    # 补日期时，用户常重复同一个指标并明确指定全院或科室。
+    # 仍应完成等待日期的原问题，保留原先的调查意图和升降假设。
+    # 对不同指标不做此继承，避免把旧问题的方向带入新问题。
+    if (previous.get('clarification', '').startswith('请说明分析的起止日期')
+            and date_specified and not date_error and explicit_metrics
+            and set(explicit_metrics) == set(previous.get('metrics', []))
+            and not denies_investigation):
+        followup = True
     if previous.get("clarification") and explicit_metrics and not date_specified:
         remainder = text
         for _, phrases in _METRIC_WORDS:
@@ -482,9 +492,10 @@ def make_plan(query, today, previous=None, departments=()):
         ranking = False
         if (len(selected) > 1 or (selected and only_hospital)) and not clarification:
             clarification = "所选多个科室与不拆分科室的要求冲突，请明确范围。"
-    investigate = bool(re.search(r"为什么|为何|原因|驱动|归因|解释|影响因素|深入(?:分析|调查|追查|研究)|再分析一下|追查|查证|调查", text))
+    investigation_text = re.sub(no_investigation, '', text)
+    investigate = bool(re.search(r"为什么|为何|原因|驱动|归因|解释|影响因素|深入(?:分析|调查|追查|研究)|再分析一下|追查|查证|调查", investigation_text))
     prior_direction = None
-    if pending and previous.get('investigate'):
+    if pending and previous.get('investigate') and not denies_investigation:
         investigate = True
         if not previous.get('metrics') or previous['metrics'] == metrics:
             prior_direction = previous.get('direction')

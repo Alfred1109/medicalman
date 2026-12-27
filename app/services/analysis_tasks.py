@@ -6,6 +6,8 @@ from hashlib import sha256
 import threading
 import time
 
+from flask import g
+
 from app import db
 from app.models.user import User
 from .access import can_analyze
@@ -76,6 +78,7 @@ class AnalysisTasks:
             def guard():
                 # 在每次模型调用及每个工具前重新授权。停止或重试后旧执行不得再发起新动作。
                 if not _authorized(owner):
+                    self.store.clear_checkpoint(row)
                     raise ValueError('分析权限已变更，调查已终止。')
                 current = self.store.get(owner, key)
                 if current['status'] != 'running' or current['attempt'] != row['attempt']:
@@ -83,10 +86,21 @@ class AnalysisTasks:
 
             try:
                 if not _authorized(owner):
+                    self.store.clear_checkpoint(row)
                     raise ValueError('分析权限已变更，任务已终止。')
                 previous, memory = self.store.context(owner, key)
+                g.analysis_history = self.store.context_history(owner, key)
+                g.analysis_checkpoint = self.store.checkpoint(row)
+
+                def save_analysis_checkpoint(data):
+                    guard()
+                    if not self.store.save_checkpoint(row, data):
+                        raise Stopped
+
+                g.save_analysis_checkpoint = save_analysis_checkpoint
                 result = analyze(json.loads(row['payload']), owner, previous, memory, step, cancelled, guard)
                 if not _authorized(owner):
+                    self.store.clear_checkpoint(row)
                     raise ValueError('分析权限已变更，结果未保存。')
                 self.store.advance(row, result['status'], steps, result)
             except Stopped:
